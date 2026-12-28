@@ -9,6 +9,27 @@ Install [Rust with Cargo](https://rustup.rs/) and a native linker. Tested with R
 ```bash
 git clone https://github.com/dinesh-88/titan-brokerage.git
 cd titan-brokerage
+cargo run --locked --offline
+```
+
+Leave this terminal running. By default SIMX listens on 127.0.0.1:9000 for ALP. Use `cargo run --offline -- serve BET` instead for BET. In a second terminal at the repository root, run these commands individually.
+
+```bash
+cargo run -q --offline -- send PING
+cargo run -q --offline -- send NEW 1 1 1 SELL 40 9.90 DAY
+cargo run -q --offline -- send NEW 2 1 2 BUY 100 10.00 DAY
+cargo run -q --offline -- send DEPTH
+cargo run -q --offline -- send CANCEL 2 1 2
+cargo run -q --offline -- send DEPTH
+```
+
+The first depth shows 60 shares at 10.00. The second shows an empty book. The server waits for incoming orders and retains state across client disconnects. Stop with Ctrl+C. Restarting clears all state. Use fresh IDs within each session.
+
+This unauthenticated loopback protocol is for trusted local simulation. Any local client can supply account IDs. Send one newline-terminated command per line (1024 bytes maximum including newline). Use the replay syntax below without the timestamp. The server assigns elapsed milliseconds, rejects CLOSE, and accepts PING and DEPTH. Each reply starts with OK or ERR. Idle connections time out after five minutes while the server keeps running.
+
+## One-shot demo and replay
+
+```bash
 cargo run --locked --offline -- demo
 ```
 
@@ -28,7 +49,7 @@ cargo run --locked --offline -- ALP < exchange-simulator/simulator/demo.txt
 
 The simulator calls the matching engine in the same process. Run the engine tests independently with `cargo test --offline -p titan-matching`.
 
-## Custom input
+## Custom replay input
 
 Use ALP for a 0.01 tick or BET for 0.05. Quantities are positive whole shares. Times are nondecreasing virtual milliseconds. In interactive mode press Ctrl+D to finish on Unix.
 

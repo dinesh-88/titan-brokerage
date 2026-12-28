@@ -1,3 +1,4 @@
+mod server;
 use std::io::{self, BufRead};
 use titan_domain::*;
 use titan_matching::*;
@@ -84,14 +85,17 @@ fn bench() {
     println!("100000 submissions, 50000 matches in {:?}", start.elapsed());
 }
 fn main() -> Result<(), String> {
-    match std::env::args().nth(1).as_deref() {
-        None | Some("demo") => run(&include_bytes!("../demo.txt")[..], Listing::Alp),
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        None | Some("serve") => server::serve(args.next().as_deref()).map_err(|e| e.to_string()),
+        Some("send") => server::send(args.collect::<Vec<_>>().join(" ")).map_err(|e| e.to_string()),
+        Some("demo") => run(&include_bytes!("../demo.txt")[..], Listing::Alp),
         Some("ALP") => run(io::stdin().lock(), Listing::Alp),
         Some("BET") => run(io::stdin().lock(), Listing::Bet),
         Some("bench") => {
             bench();
             Ok(())
         }
-        _ => Err("usage: titan-simulator [demo|ALP|BET|bench]".into()),
+        _ => Err("usage: titan-simulator [serve [ALP|BET]|send COMMAND|demo|ALP|BET|bench]".into()),
     }
 }
