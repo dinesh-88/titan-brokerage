@@ -44,10 +44,12 @@ pub struct Book {
     asks: Queue,
     index: HashMap<OrderId, (Side, Key)>,
     seen: HashSet<OrderId>,
+    generated: Option<u64>,
     clock: u64,
     seq: u64,
     trades: u64,
     closed: bool,
+    auction: bool,
 }
 impl Book {
     pub fn new(listing: Listing) -> Self {
@@ -57,10 +59,12 @@ impl Book {
             asks: Queue::new(),
             index: HashMap::new(),
             seen: HashSet::new(),
+            generated: None,
             clock: 0,
             seq: 0,
             trades: 0,
             closed: false,
+            auction: false,
         }
     }
     pub fn set_time(&mut self, ms: u64) -> Result<(), &'static str> {
@@ -71,8 +75,12 @@ impl Book {
         Ok(())
     }
     fn event(&mut self, out: &mut Vec<String>, body: String) {
+        out.push(self.notice(body))
+    }
+    /// Sequence venue notices alongside book events.
+    pub fn notice(&mut self, body: String) -> String {
         self.seq += 1;
-        out.push(format!("{} {} {}", self.seq, self.clock, body))
+        format!("{} {} {body}", self.seq, self.clock)
     }
     fn queue(&self, s: Side) -> &Queue {
         match s {
@@ -85,6 +93,12 @@ impl Book {
             Side::Buy => &mut self.bids,
             Side::Sell => &mut self.asks,
         }
+    }
+    pub fn resting(&self) -> impl Iterator<Item = Resting> + '_ {
+        self.bids.values().chain(self.asks.values()).copied()
+    }
+    pub fn reopen(&mut self) {
+        self.closed = false;
     }
     pub fn lookup(&self, id: OrderId) -> Option<Resting> {
         let &(s, k) = self.index.get(&id)?;
@@ -109,12 +123,31 @@ impl Book {
         let (s, k) = self.index.remove(&id).unwrap();
         self.queue_mut(s).remove(&k);
     }
+    /// Reserve the upper half of the ID space for monotonically increasing
+    /// synthetic flow. Only a high-water mark is needed for duplicate checks.
+    pub fn simulated(listing: Listing) -> Self {
+        Self {
+            generated: Some(1 << 63),
+            ..Self::new(listing)
+        }
+    }
     pub fn submit(&mut self, o: Order) -> Result<Vec<String>, &'static str> {
         if self.closed {
             return Err("closed");
         }
         self.listing.validate(o.price)?;
-        if !self.seen.insert(o.id) {
+        if self.auction {
+            if o.policy != Policy::Day {
+                return Err("auction requires DAY");
+            }
+            self.check_cross(o.owner, o.side, o.price)?;
+        }
+        if let Some(last) = self.generated.as_mut().filter(|_| o.id.0 >= 1 << 63) {
+            if o.id.0 <= *last {
+                return Err("duplicate generated id");
+            }
+            *last = o.id.0;
+        } else if !self.seen.insert(o.id) {
             return Err("duplicate id");
         }
         let mut out = vec![];
@@ -150,7 +183,7 @@ impl Book {
                 return;
             }
         }
-        while left > 0 {
+        while !self.auction && left > 0 {
             let Some((&k, &maker)) = self.queue(opposite).first_key_value() else {
                 break;
             };
@@ -217,6 +250,9 @@ impl Book {
     ) -> Result<Vec<String>, &'static str> {
         let r = self.owned(owner, id)?;
         self.listing.validate(price)?;
+        if self.auction {
+            self.check_cross(owner, r.order.side, price)?;
+        }
         let filled = r.order.qty.get() - r.remaining;
         if qty.get() <= filled {
             return Err("total must exceed fills; use cancel to close");
@@ -252,11 +288,93 @@ impl Book {
             .map(|r| r.order.id)
             .collect();
         let mut out = vec![];
+        self.auction = false;
         self.closed = true;
         for id in ids {
             let n = self.lookup(id).unwrap().remaining;
             self.remove(id);
             self.event(&mut out, format!("EXPIRE {} {n}", id.0))
+        }
+        out
+    }
+}
+
+// Batch auction uses the same price/time queues. A crossing self-order
+// is rejected on entry so the clearing volume is executable.
+impl Book {
+    fn check_cross(&self, owner: Owner, side: Side, price: Price) -> Result<(), &'static str> {
+        let opp = if side == Side::Buy {
+            Side::Sell
+        } else {
+            Side::Buy
+        };
+        if self
+            .queue(opp)
+            .range(..=(key(opp, price), u64::MAX))
+            .any(|(_, r)| r.order.owner == owner)
+        {
+            return Err("auction self-cross");
+        }
+        Ok(())
+    }
+    pub fn begin_auction(&mut self) {
+        self.auction = true;
+    }
+    pub fn indicative(&self, reference: u64) -> Option<(Price, u128)> {
+        let mut points = BTreeMap::<Price, (u128, u128)>::new();
+        let mut demand = 0;
+        for (price, n) in self.depth(Side::Buy) {
+            points.entry(price).or_default().0 = n;
+            demand += n;
+        }
+        for (price, n) in self.depth(Side::Sell) {
+            points.entry(price).or_default().1 = n;
+        }
+        let mut supply = 0;
+        points
+            .into_iter()
+            .filter_map(|(p, (buys, sells))| {
+                supply += sells;
+                let vol = demand.min(supply);
+                let imbalance = demand.abs_diff(supply);
+                demand -= buys;
+                (vol > 0).then_some((p, vol, imbalance))
+            })
+            .min_by_key(|(p, v, i)| (std::cmp::Reverse(*v), *i, p.cents().abs_diff(reference), *p))
+            .map(|(p, v, _)| (p, v))
+    }
+    pub fn uncross(&mut self, reference: u64) -> Vec<String> {
+        self.auction = false;
+        let mut out = vec![];
+        if let Some((price, mut volume)) = self.indicative(reference) {
+            while volume > 0 {
+                let bid = *self.bids.first_key_value().unwrap().1;
+                let ask = *self.asks.first_key_value().unwrap().1;
+                let n = bid.remaining.min(ask.remaining);
+                debug_assert!(
+                    bid.order.price >= price
+                        && ask.order.price <= price
+                        && bid.order.owner != ask.order.owner
+                );
+                for r in [bid, ask] {
+                    let id = r.order.id;
+                    if r.remaining == n {
+                        self.remove(id)
+                    } else {
+                        let (side, k) = self.index[&id];
+                        self.queue_mut(side).get_mut(&k).unwrap().remaining -= n;
+                    }
+                }
+                self.trades += 1;
+                volume -= u128::from(n);
+                self.event(
+                    &mut out,
+                    format!(
+                        "TRADE {} {} {} {n} {price}",
+                        self.trades, ask.order.id.0, bid.order.id.0
+                    ),
+                );
+            }
         }
         out
     }

@@ -1,4 +1,8 @@
+mod dashboard;
+mod fix;
+mod market;
 mod server;
+mod venue;
 use std::io::{self, BufRead};
 use titan_domain::*;
 use titan_matching::*;
@@ -89,6 +93,7 @@ fn main() -> Result<(), String> {
     match args.next().as_deref() {
         None | Some("serve") => server::serve(args.next().as_deref()).map_err(|e| e.to_string()),
         Some("send") => server::send(args.collect::<Vec<_>>().join(" ")).map_err(|e| e.to_string()),
+        Some("scenario") => scenario(io::stdin().lock()),
         Some("demo") => run(&include_bytes!("../demo.txt")[..], Listing::Alp),
         Some("ALP") => run(io::stdin().lock(), Listing::Alp),
         Some("BET") => run(io::stdin().lock(), Listing::Bet),
@@ -96,6 +101,48 @@ fn main() -> Result<(), String> {
             bench();
             Ok(())
         }
-        _ => Err("usage: titan-simulator [serve [ALP|BET]|send COMMAND|demo|ALP|BET|bench]".into()),
+        _ => Err(
+            "usage: titan-simulator [serve [ALP|BET]|send COMMAND|demo|scenario|ALP|BET|bench]"
+                .into(),
+        ),
     }
+}
+
+fn scenario(reader: impl BufRead) -> Result<(), String> {
+    let config = match std::env::var("SIMX_CONFIG") {
+        Ok(path) => std::fs::read_to_string(path).map_err(|e| e.to_string())?,
+        Err(_) => venue::CONFIG.into(),
+    };
+    let default = config
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.starts_with('#') && !s.is_empty())
+        .and_then(|s| s.split_whitespace().next())
+        .ok_or("empty config")?;
+    let mut v = venue::Venue::load(&config, default, false, None)?;
+    v.paused = true;
+    for (i, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let (ts, cmd) = line
+            .trim()
+            .split_once(char::is_whitespace)
+            .ok_or("missing command")?;
+        let ms = number(ts)?;
+        if ms < v.time()
+            || matches!(cmd.trim(), "PLAY" | "PAUSE")
+            || cmd.trim().starts_with("STEP ")
+        {
+            return Err(format!("invalid clock at line {}", i + 1));
+        }
+        v.set_scenario_time(ms);
+        let response = v.request(cmd);
+        println!("{ms} {response}");
+        if response.starts_with("ERR") {
+            return Err(format!("scenario line {}", i + 1));
+        }
+    }
+    Ok(())
 }

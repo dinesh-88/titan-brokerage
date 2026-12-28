@@ -11,6 +11,7 @@ ids!(Tenant, Account, OrderId, ExecutionId);
 pub struct Owner(pub Tenant, pub Account);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listing {
+    Custom(std::num::NonZeroU64),
     Alp,
     Bet,
 }
@@ -19,6 +20,7 @@ impl Listing {
         match self {
             Self::Alp => 1,
             Self::Bet => 5,
+            Self::Custom(n) => n.get(),
         }
     }
     pub fn validate(self, p: Price) -> Result<(), &'static str> {

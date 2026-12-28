@@ -1,57 +1,16 @@
 //! Local simulator protocol. One command per line, one response per line.
-use super::command;
+use crate::venue::{Venue as Session, CONFIG};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-use titan_domain::Listing;
-use titan_matching::{Book, Side};
 
-const ADDRESS: &str = "127.0.0.1:9000";
 const MAX_LINE: u64 = 1024;
-struct Session {
-    book: Book,
-    start: Instant,
-}
-impl Session {
-    fn request(&mut self, line: &str) -> String {
-        match line {
-            "PING" => "OK PONG".into(),
-            "DEPTH" => {
-                let levels = |s| {
-                    self.book
-                        .depth(s)
-                        .iter()
-                        .map(|(p, n)| format!("{n}@{p}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                format!(
-                    "OK Buy [{}] Sell [{}]",
-                    levels(Side::Buy),
-                    levels(Side::Sell)
-                )
-            }
-            _ if matches!(
-                line.split_whitespace().next(),
-                Some("NEW" | "REPLACE" | "CANCEL")
-            ) =>
-            {
-                let ms = self.start.elapsed().as_millis();
-                match command(&mut self.book, &format!("{ms} {line}")) {
-                    Ok(events) => format!("OK {}", events.join(" | ")),
-                    Err(e) => format!("ERR {e}"),
-                }
-            }
-            _ => "ERR expected NEW, CANCEL, REPLACE, DEPTH or PING".into(),
-        }
-    }
-}
 fn handle(mut stream: TcpStream, session: Arc<Mutex<Session>>) -> io::Result<()> {
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(8)))?;
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     loop {
@@ -63,33 +22,55 @@ fn handle(mut stream: TcpStream, session: Arc<Mutex<Session>>) -> io::Result<()>
             return writeln!(stream, "ERR incomplete or oversized command");
         }
         // Serialize matching and timestamp assignment. Never hold the book during socket I/O.
-        let reply = session
-            .lock()
-            .map_err(|_| io::Error::other("session unavailable"))?
-            .request(line.trim());
+        let text = line.trim();
+        if text == "DISCONNECT" {
+            return Ok(());
+        }
+        if text.starts_with("WATCH ") {
+            return watch(stream, session, text);
+        }
+        let (reply, delay) = {
+            let mut state = session.lock().unwrap();
+            (state.request(text), state.delay)
+        };
+        thread::sleep(Duration::from_millis(delay));
         writeln!(stream, "{reply}")?;
     }
 }
 pub fn serve(symbol: Option<&str>) -> io::Result<()> {
-    let listing = match symbol.unwrap_or("ALP") {
-        "ALP" => Listing::Alp,
-        "BET" => Listing::Bet,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected ALP or BET",
-            ))
-        }
+    let addr = std::env::var("SIMX_PORT")
+        .unwrap_or_else(|_| "9000".into())
+        .parse::<u16>()
+        .map_err(io::Error::other)?;
+    let listener = TcpListener::bind(("127.0.0.1", addr))?;
+    let cfg = match std::env::var("SIMX_CONFIG") {
+        Ok(p) => std::fs::read_to_string(p)?,
+        Err(_) => CONFIG.to_owned(),
     };
-    let listener = TcpListener::bind(ADDRESS)?;
-    let session = Arc::new(Mutex::new(Session {
-        book: Book::new(listing),
-        start: Instant::now(),
-    }));
-    println!(
-        "SIMX {} listening on {ADDRESS}. Press Ctrl+C to stop.",
-        symbol.unwrap_or("ALP")
-    );
+    let default = symbol.unwrap_or("ALP");
+    let state = Session::load(
+        &cfg,
+        default,
+        std::env::var("SIMX_AUTO").as_deref() != Ok("0"),
+        std::env::var("SIMX_JOURNAL").ok().as_deref(),
+    )
+    .map_err(io::Error::other)?;
+    let session = Arc::new(Mutex::new(state));
+    crate::dashboard::start(session.clone())?;
+    crate::fix::start(session.clone())?;
+    let tick = std::env::var("SIMX_TICK_MS")
+        .unwrap_or_else(|_| "1000".into())
+        .parse::<u64>()
+        .map_err(io::Error::other)?;
+    if !(50..=60000).contains(&tick) {
+        return Err(io::Error::other("tick must be 50..60000 ms"));
+    }
+    let clock = session.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(tick));
+        clock.lock().unwrap().pulse()
+    });
+    println!("SIMX default {default} listening on 127.0.0.1:{addr}. Ctrl+C to stop.");
     for incoming in listener.incoming() {
         let mut stream = match incoming {
             Ok(s) => s,
@@ -121,9 +102,20 @@ pub fn send(line: String) -> io::Result<()> {
             "provide one command under 1024 bytes",
         ));
     }
-    let mut stream = TcpStream::connect(ADDRESS)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut stream = TcpStream::connect((
+        "127.0.0.1",
+        std::env::var("SIMX_PORT")
+            .unwrap_or_else(|_| "9000".into())
+            .parse::<u16>()
+            .map_err(io::Error::other)?,
+    ))?;
+    stream.set_read_timeout(Some(Duration::from_secs(8)))?;
     writeln!(stream, "{line}")?;
+    if line.starts_with("WATCH ") {
+        stream.set_read_timeout(None)?;
+        io::copy(&mut stream, &mut io::stdout())?;
+        return Ok(());
+    }
     let mut reply = String::new();
     BufReader::new(stream).read_line(&mut reply)?;
     if !reply.starts_with("OK ") {
@@ -140,10 +132,9 @@ pub fn send(line: String) -> io::Result<()> {
 fn reconnect_and_match() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let session = Arc::new(Mutex::new(Session {
-        book: Book::new(Listing::Alp),
-        start: Instant::now(),
-    }));
+    let session = Arc::new(Mutex::new(
+        Session::load(CONFIG, "ALP", false, None).unwrap(),
+    ));
     let server = thread::spawn(move || {
         for stream in listener.incoming().take(2) {
             handle(stream.unwrap(), session.clone()).unwrap()
@@ -161,10 +152,63 @@ fn reconnect_and_match() {
         result
     };
     assert!(query("NEW 1 1 1 SELL 40 9.90 DAY").contains("REST 1 40"));
-    let result = query("CLOSE\nNEW bad\nNEW 2 1 2 BUY 100 10 DAY\nDEPTH\nCANCEL 2 1 2\nDEPTH");
+    let result = query("INVALID\nNEW bad\nNEW 2 1 2 BUY 100 10 DAY\nDEPTH\nCANCEL 2 1 2\nDEPTH");
     assert_eq!(result.matches("ERR").count(), 2);
     assert!(result.contains("TRADE 1 1 2 40 9.90"));
     assert!(result.contains("Buy [60@10.00]"));
     assert!(result.ends_with("OK Buy [] Sell []\n"));
     server.join().unwrap();
+}
+fn watch(mut stream: TcpStream, session: Arc<Mutex<Session>>, line: &str) -> io::Result<()> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    let symbol = fields[1];
+    let mut cursor = match fields.as_slice() {
+        ["WATCH", _] => None,
+        ["WATCH", _, n] => match n.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return writeln!(stream, "ERR invalid cursor"),
+        },
+        _ => return writeln!(stream, "ERR WATCH symbol [sequence]"),
+    };
+    let mut idle = 0;
+    loop {
+        let lines = {
+            let state = session.lock().unwrap();
+            if state.failed {
+                return Err(io::Error::other("journal failed"));
+            }
+            let Some(m) = state.markets.get(symbol) else {
+                drop(state);
+                return writeln!(stream, "ERR unknown symbol");
+            };
+            let mut lines = vec![];
+            if let Some(n) = cursor {
+                if n > m.seq || m.seq - n > m.feed.len() as u64 {
+                    lines.push(format!("GAP {symbol} {}", m.snapshot()))
+                } else if n < m.seq {
+                    for (_, msg) in m.feed.iter().skip(m.feed.len() - (m.seq - n) as usize) {
+                        lines.push(format!("EVENT {symbol} {msg}"))
+                    }
+                    lines.push(format!("SNAP {symbol} {}", m.snapshot()))
+                }
+            } else {
+                lines.push(format!("SNAP {symbol} {}", m.snapshot()))
+            }
+            cursor = Some(m.seq);
+            lines
+        };
+        if lines.is_empty() {
+            idle += 1;
+            if idle == 100 {
+                writeln!(stream, "PING")?;
+                idle = 0
+            }
+        } else {
+            idle = 0
+        }
+        for msg in lines {
+            writeln!(stream, "{msg}")?
+        }
+        thread::sleep(Duration::from_millis(50))
+    }
 }
