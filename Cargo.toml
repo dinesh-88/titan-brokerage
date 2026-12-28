@@ -1,3 +1,7 @@
 [workspace]
-members = ["domain", "matching", "simulator"]
+members = [
+    "crates/domain",
+    "exchange-simulator/matching-engine",
+    "exchange-simulator/simulator",
+]
 resolver = "2"

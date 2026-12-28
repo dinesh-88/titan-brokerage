@@ -7,7 +7,7 @@ Native Rust exchange simulator. Each run starts one empty, in-memory order book.
 Install [Rust with Cargo](https://rustup.rs/) and a native linker. Tested with Rust 1.85.0. The workspace uses the standard library only.
 
 ```bash
-# Extract the ZIP first, then enter its project directory.
+git clone https://github.com/dinesh-88/titan-brokerage.git
 cd titan-brokerage
 cargo run --locked --offline -- demo
 ```
@@ -15,8 +15,18 @@ cargo run --locked --offline -- demo
 The demo prints a trade for 40 at 9.90, a resting bid for 60 at 10.00, then a cancellation and empty depth. To replay the same input from a file, run the following from the repository root.
 
 ```bash
-cargo run --locked --offline -- ALP < simulator/demo.txt
+cargo run --locked --offline -- ALP < exchange-simulator/simulator/demo.txt
 ```
+
+## Workspace layout
+
+| Directory | Role |
+| --- | --- |
+| `crates/domain` | Shared identifiers, prices, quantities and listing rules |
+| `exchange-simulator/matching-engine` | Order book, matching logic and integration tests |
+| `exchange-simulator/simulator` | Command-line executable and demo input |
+
+The simulator calls the matching engine in the same process. Run the engine tests independently with `cargo test --offline -p titan-matching`.
 
 ## Custom input
 
