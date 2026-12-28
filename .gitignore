@@ -1,0 +1,17 @@
+# Rust build output (track Cargo.lock)
+/target/
+**/*.rs.bk
+# Local credentials and runtime data
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+/data/
+/logs/
+*.log
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+*.swp
