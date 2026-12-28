@@ -1,0 +1,97 @@
+use std::io::{self, BufRead};
+use titan_domain::*;
+use titan_matching::*;
+
+fn number(s: &str) -> Result<u64, &'static str> {
+    s.parse().map_err(|_| "invalid integer")
+}
+fn owner(t: &str, a: &str) -> Result<Owner, &'static str> {
+    Ok(Owner(Tenant(number(t)?), Account(number(a)?)))
+}
+fn qty(s: &str) -> Result<Qty, &'static str> {
+    Qty::new(s.parse().map_err(|_| "invalid quantity")?)
+}
+fn command(book: &mut Book, line: &str) -> Result<Vec<String>, &'static str> {
+    let parts: Vec<_> = line.split_whitespace().collect();
+    let (time, args) = parts.split_first().ok_or("missing timestamp")?;
+    book.set_time(number(time)?)?;
+    match args {
+        ["NEW", t, a, id, side, q, p, policy] => book.submit(Order {
+            id: OrderId(number(id)?),
+            owner: owner(t, a)?,
+            side: match *side {
+                "BUY" => Side::Buy,
+                "SELL" => Side::Sell,
+                _ => return Err("invalid side"),
+            },
+            qty: qty(q)?,
+            price: p.parse()?,
+            policy: match *policy {
+                "DAY" => Policy::Day,
+                "IOC" => Policy::Ioc,
+                "FOK" => Policy::Fok,
+                "MARKET" => Policy::ProtectedMarket,
+                _ => return Err("invalid policy"),
+            },
+        }),
+        ["CANCEL", t, a, id] => book.cancel(owner(t, a)?, OrderId(number(id)?)),
+        ["REPLACE", t, a, id, q, p] => {
+            book.replace(owner(t, a)?, OrderId(number(id)?), qty(q)?, p.parse()?)
+        }
+        ["CLOSE"] => Ok(book.close()),
+        _ => Err("invalid command"),
+    }
+}
+fn run(reader: impl BufRead, listing: Listing) -> Result<(), String> {
+    let mut book = Book::new(listing);
+    for (i, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        for event in command(&mut book, &line).map_err(|e| format!("line {}: {e}", i + 1))? {
+            println!("{event}")
+        }
+        for side in [Side::Buy, Side::Sell] {
+            let levels = book
+                .depth(side)
+                .into_iter()
+                .map(|(p, n)| format!("{n}@{p}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!("{side:?} [{}]", levels);
+        }
+    }
+    Ok(())
+}
+fn bench() {
+    let mut book = Book::new(Listing::Alp);
+    let start = std::time::Instant::now();
+    for id in 0..100_000 {
+        let buy = id % 2 == 1;
+        let events = book
+            .submit(Order {
+                id: OrderId(id),
+                owner: Owner(Tenant(1), Account(id % 2)),
+                qty: Qty::new(1).unwrap(),
+                price: "10".parse().unwrap(),
+                side: if buy { Side::Buy } else { Side::Sell },
+                policy: Policy::Day,
+            })
+            .unwrap();
+        std::hint::black_box(events);
+    }
+    println!("100000 submissions, 50000 matches in {:?}", start.elapsed());
+}
+fn main() -> Result<(), String> {
+    match std::env::args().nth(1).as_deref() {
+        None | Some("demo") => run(&include_bytes!("../demo.txt")[..], Listing::Alp),
+        Some("ALP") => run(io::stdin().lock(), Listing::Alp),
+        Some("BET") => run(io::stdin().lock(), Listing::Bet),
+        Some("bench") => {
+            bench();
+            Ok(())
+        }
+        _ => Err("usage: titan-simulator [demo|ALP|BET|bench]".into()),
+    }
+}

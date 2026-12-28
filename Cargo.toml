@@ -1,0 +1,3 @@
+[workspace]
+members = ["domain", "matching", "simulator"]
+resolver = "2"

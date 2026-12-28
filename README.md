@@ -1,0 +1,59 @@
+# Titan Brokerage
+
+Native Rust exchange simulator. Each run starts one empty, in-memory order book. All orders and prices are simulated. No live connectivity or persistence.
+
+## Run
+
+Install [Rust with Cargo](https://rustup.rs/) and a native linker. Tested with Rust 1.85.0. The workspace uses the standard library only.
+
+```bash
+# Extract the ZIP first, then enter its project directory.
+cd titan-brokerage
+cargo run --locked --offline -- demo
+```
+
+The demo prints a trade for 40 at 9.90, a resting bid for 60 at 10.00, then a cancellation and empty depth. To replay the same input from a file, run the following from the repository root.
+
+```bash
+cargo run --locked --offline -- ALP < simulator/demo.txt
+```
+
+## Custom input
+
+Use ALP for a 0.01 tick or BET for 0.05. Quantities are positive whole shares. Times are nondecreasing virtual milliseconds. In interactive mode press Ctrl+D to finish on Unix.
+
+```bash
+cargo run --offline -- BET <<'ORDERS'
+0 NEW 1 10 101 SELL 50 12.50 DAY
+1 NEW 2 20 102 BUY 80 12.55 DAY
+2 REPLACE 2 20 102 70 12.45
+3 CANCEL 2 20 102
+4 CLOSE
+ORDERS
+```
+
+```text
+ms NEW tenant account id BUY|SELL quantity price DAY|IOC|FOK|MARKET
+ms REPLACE tenant account id new_total new_price
+ms CANCEL tenant account id
+ms CLOSE
+```
+
+Order IDs are unique across the session. REPLACE totals include previous fills and must exceed filled quantity. Use CANCEL to remove the remainder. Invalid input stops execution with a line number. CLOSE expires outstanding orders. Start a new process for another session.
+
+DAY limits rest until matched, cancelled or expired. IOC cancels any remainder. FOK requires enough eligible quantity for the entire order. MARKET requires a worst acceptable price and never rests. Orders from the same tenant and account cannot trade with each other.
+
+Event lines begin with sequence and virtual time. TRADE fields are execution ID, resting order ID, incoming order ID, shares and price. Depth lines show aggregate shares per price, best first.
+
+## Verify
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo run --release --offline -- bench
+```
+
+Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
+
+[MIT license](LICENSE)

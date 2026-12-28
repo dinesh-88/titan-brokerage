@@ -1,0 +1,8 @@
+[package]
+name = "titan-simulator"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+titan-domain = { path = "../domain" }
+titan-matching = { path = "../matching" }
