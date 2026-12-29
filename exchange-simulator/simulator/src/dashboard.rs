@@ -2,7 +2,7 @@ use crate::venue::Venue;
 use std::fmt::Write as _;
 use std::{
     io::{self, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -61,20 +61,54 @@ pub fn start(state: Arc<Mutex<Venue>>) -> io::Result<()> {
             {
                 continue;
             }
-            let mut buf = [0; 4096];
-            if client
-                .read(&mut buf)
-                .is_ok_and(|n| buf[..n].starts_with(b"GET / "))
-            {
-                let html = page(
-                    &state.lock().unwrap(),
-                    Arc::strong_count(&state).saturating_sub(4),
-                );
-                let _=write!(client,"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{html}",html.len());
-            } else {
-                let _ = client.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-            }
+            let _ = respond(&mut client, &state);
         }
     });
+    Ok(())
+}
+
+fn respond(client: &mut TcpStream, state: &Arc<Mutex<Venue>>) -> io::Result<()> {
+    // Headers may arrive in several TCP reads. Bound the total request size.
+    let mut buf = [0; 16384];
+    let mut len = 0;
+    let start = std::time::Instant::now();
+    loop {
+        if len == buf.len() {
+            return client.write_all(
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+            );
+        }
+        let n = client.read(&mut buf[len..])?;
+        if n == 0 || start.elapsed() > Duration::from_secs(2) {
+            return Ok(());
+        }
+        let from = len.saturating_sub(3);
+        len += n;
+        if buf[from..len].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let first = buf[..len].split(|b| *b == b'\n').next().unwrap_or_default();
+    let mut parts = std::str::from_utf8(first)
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let path = parts
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    let (status,html) = match (method,path) {
+        ("GET"|"HEAD", "/" | "/index.html" | "/dashboard" | "/dashboard/" | "/dashboard/index.html") =>
+            ("200 OK",page(&state.lock().unwrap(),Arc::strong_count(state).saturating_sub(4))),
+        ("GET"|"HEAD","/favicon.ico") => return client.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
+        ("GET"|"HEAD",_) => ("404 Not Found",r#"<h1>Page not found</h1><a href="/">Open the SIMX dashboard</a>"#.to_string()),
+        _ => return client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
+    };
+    write!(client,"HTTP/1.1 {status}\r\nCache-Control: no-store\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",html.len())?;
+    if method == "GET" {
+        client.write_all(html.as_bytes())?
+    }
     Ok(())
 }

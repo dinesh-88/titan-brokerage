@@ -98,8 +98,16 @@ with tempfile.TemporaryDirectory() as temp:
             assert lines.readline().startswith(b"EVENT BET 1")
             assert lines.readline().startswith(b"SNAP BET 1")
         before = command("BET QUOTE")
-        with urllib.request.urlopen("http://127.0.0.1:19502/", timeout=3) as page:
-            assert b"BET" in page.read()
+        base = "http://127.0.0.1:19502"
+        for route in ["/", "/?test=1", "/dashboard", "/dashboard/", "/index.html"]:
+            with urllib.request.urlopen(base + route, timeout=3) as page:
+                assert page.status == 200 and b"BET" in page.read()
+        with connect(19502) as web:
+            web.sendall(b"HE")
+            time.sleep(0.05)
+            web.sendall(b"AD /dashboard?test=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = web.makefile("rb").read()
+            assert response.startswith(b"HTTP/1.1 200") and response.endswith(b"\r\n\r\n")
     with server(path):
         with connect(19501) as s:
             send(s, 7, "A", "98=0|108=30|")
