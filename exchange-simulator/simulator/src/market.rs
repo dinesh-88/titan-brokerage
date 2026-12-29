@@ -67,6 +67,18 @@ pub struct Market {
     pub history: BTreeMap<u64, Vec<String>>,
 }
 impl Market {
+    // Absolute bars keep volume accurate when FIX coalesces multiple trades.
+    pub fn md_summary(&self, count: usize) -> String {
+        let mut out = format!("|9011={}", self.state);
+        for (min, b) in self.bars.iter().rev().take(count) {
+            out.push_str(&format!(
+                "|9010={min},{},{},{},{},{}",
+                b.open, b.high, b.low, b.last, b.volume
+            ));
+        }
+        out
+    }
+
     pub fn new(fields: &[&str], auto: bool) -> Result<Self> {
         let [tick, lot, max, low, mid, high, seed] = fields else {
             return Err("expected tick_cents lot max low mid high seed");

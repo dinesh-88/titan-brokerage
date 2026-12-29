@@ -13,9 +13,7 @@ pub fn message(line: &str) -> Option<String> {
         _ => None,
     };
     Some(match parts.as_slice() {
-        ["WATCH", sym] => {
-            format!("V|262={sym}|263=1|264=5|265=1|267=3|269=0|269=1|269=2|146=1|55={sym}")
-        }
+        ["WATCH", sym] => titan_fix::watch(sym),
         ["UNWATCH", sym] => format!("V|262={sym}|263=2"),
         ["STATUS", id, sym] => format!("H|11={id}|55={sym}"),
         ["CANCEL", id, old, sym, dir] => format!("F|11={id}|41={old}|55={sym}|54={}", side(dir)?),

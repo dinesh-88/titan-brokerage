@@ -5,6 +5,7 @@ use titan_matching::Side;
 type Levels = BTreeMap<(u8, Price), u128>;
 pub(super) struct Subscription {
     symbol: String,
+    summary: bool,
     depth: usize,
     types: String,
     incremental: bool,
@@ -44,6 +45,9 @@ impl Subscription {
         for ((kind, p), n) in bids.chain(others) {
             msg.push_str(&format!("|269={kind}|270={p}|271={n}"))
         }
+        if self.summary {
+            msg.push_str(&v.markets[&self.symbol].md_summary(20))
+        }
         msg
     }
     pub(super) fn update(&mut self, req: &str, v: &Venue) -> Option<String> {
@@ -81,9 +85,14 @@ impl Subscription {
             self.snapshot(req, v)
         } else {
             format!(
-                "X|262={req}|83={seq}|268={}|{}",
+                "X|262={req}|83={seq}|268={}|{}{}",
                 entries.len(),
-                entries.join("|")
+                entries.join("|"),
+                if self.summary {
+                    v.markets[&self.symbol].md_summary(2)
+                } else {
+                    String::new()
+                }
             )
         })
     }
@@ -134,6 +143,7 @@ impl Link {
         }
         let mut sub = Subscription {
             symbol: symbol.into(),
+            summary: self.profile.md,
             depth: if depth == 0 { 20 } else { depth },
             types: types.into(),
             incremental: get(f, 265) == "1",

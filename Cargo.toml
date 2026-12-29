@@ -2,6 +2,7 @@
 members = [
     "crates/fix-engine",
     "broker/exchange-gateway",
+    "broker/market-data",
     "crates/domain",
     "exchange-simulator/matching-engine",
     "exchange-simulator/simulator",

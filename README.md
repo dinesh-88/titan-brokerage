@@ -22,6 +22,42 @@ cargo run -q --offline -- send WATCH BET
 
 Ctrl+C stops the foreground process. EXIT leaves the console. Closing a client leaves the venue running. The monitor refreshes once per second. Prices move when generated or submitted liquidity trades.
 
+## Broker market data service
+
+Run the following from the repository root in terminal 1. Use the same build of SIMX and the service.
+
+```bash
+cargo build --workspace --release --locked --offline
+target/release/titan-simulator
+```
+
+In terminal 2 run `target/release/titan-market-data`. This opens a separate read-only FIX session. It needs no trading gateway process. In terminal 3 try these requests.
+
+```bash
+curl http://127.0.0.1:9100/health
+curl http://127.0.0.1:9100/quote/ALP
+curl http://127.0.0.1:9100/depth/ALP
+curl http://127.0.0.1:9100/candles/ALP
+curl -N http://127.0.0.1:9100/stream/ALP
+```
+
+| GET path | Result |
+| --- | --- |
+| /health | Readiness, feed connection, configured count, snapshot count and connection epoch. Returns 503 until all initial books arrive. |
+| /symbols | List of configured symbols |
+| /quote/ALP | Best bid, best ask and latest trade |
+| /depth/ALP | Up to five price levels per side, best first |
+| /candles/ALP | One-minute OHLCV bars in ascending simulation minute order |
+| /stream/ALP | Server-sent events with full depth on changes, sampled every 50 ms. Slow readers can skip intermediate states. |
+
+Prices are integer cents. Book and last-trade entries are pairs of price and share quantity. Empty arrays mean no available level or trade. The age_ms field measures elapsed time since the last book update. Quiet symbols can age while the feed is healthy.
+
+The service subscribes once per configured symbol, up to 1,024. It checks FIX sequence numbers and per-symbol incremental sequences. On a gap, disconnect or 12 seconds without a feed message, it clears the cache and requests fresh snapshots on reconnect. Unavailable books return 503 and stream subscribers receive a stale flag. FIX sequences reset on every MD logon. These read-only messages are excluded from the exchange session journal.
+
+The SIMX MD profile includes state (9011) and absolute OHLCV bars (9010) so repeated trades at the same price and size contribute volume even when updates are combined. Snapshots carry up to 20 recent active minutes and incrementals up to two. The service keeps up to 120 in memory per symbol. Reconnects rebuild from the snapshot. No empty minutes or permanent history are generated.
+
+Use the same SIMX_CONFIG and SIMX_FIX_PORT for both processes. For a custom session file add `TITAN_MD MD -` or replace the dash with a password and set MD_PASSWORD on the service. MD_ID defaults to TITAN_MD. MD_PORT defaults to 9100. The HTTP API is unauthenticated and loopback only. Use a trusted development host.
+
 ## Broker FIX gateway
 
 Build both binaries from the repository root. Start a manual SIMX market in terminal 1 for a deterministic two-broker example. Keep the same server and gateway journals together across restarts.
@@ -69,7 +105,7 @@ All three sockets bind only to 127.0.0.1. Use a trusted development host. By def
 | --- | --- | --- |
 | SIMX_PORT | 9000 | Line commands and streaming. Set in both terminals when overriding. |
 | SIMX_FIX_PORT | 9001 | FIX acceptor. Zero disables. |
-| SIMX_FIX_CONFIG | BROKER only | Path to FIX session definitions |
+| SIMX_FIX_CONFIG | BROKER and TITAN_MD | Path to FIX session definitions |
 | SIMX_WEB_PORT | 9002 | Read-only HTTP dashboard. Zero disables. |
 | SIMX_AUTO | 1 | Set to 0 for an empty, manually driven exchange. |
 | SIMX_TICK_MS | 1000 | 50 to 60000 ms between automatic batches |
@@ -208,7 +244,7 @@ SIMX_FIX_CONFIG=exchange-simulator/simulator/sessions.txt SIMX_JOURNAL=data/simx
 
 Check connections from another terminal with `cargo run -q --offline -- send SESSIONS`. Each sender has independent sequence numbers and only one active connection. A COPY session receives execution reports from its named trading session and can catch up after disconnect. Keep session names and account mappings stable across journal restarts.
 
-Each line is `NAME TRADE tenant account password` or `NAME COPY source password`. The sample uses a dash for unauthenticated loopback testing. For passwords use a private file such as data/sessions.key and send tag 554 on Logon. Use 16–256 printable ASCII characters without spaces or pipes. Traffic is plaintext.
+Each line is `NAME TRADE tenant account password`, `NAME COPY source password` or `NAME MD password`. The sample uses a dash for unauthenticated loopback testing. For passwords use a private file such as data/sessions.key and send tag 554 on Logon. Use 16–256 printable ASCII characters without spaces or pipes. Traffic is plaintext.
 
 Use SOH delimiters, valid BodyLength and CheckSum, and increasing MsgSeqNum starting at 1. Log on with 98=0 and 108 from 1 to 120 seconds. Optional 141=Y with sequence 1 resets transport sequences and resend history only. The resend window is 4096 messages. Set SIMX extension 9005=Y on Logon to cancel remaining orders submitted on that connection when it ends, including Logout.
 
@@ -253,6 +289,7 @@ cargo run --locked --offline -- ALP < exchange-simulator/simulator/demo.txt
 | Directory | Role |
 | --- | --- |
 | `crates/fix-engine` | Shared FIX framing, UTC timestamps and checksum validation |
+| `broker/market-data` | Read-only FIX client, local books, HTTP and streaming API |
 | `broker/exchange-gateway` | Interactive SIMX FIX initiator |
 | `crates/domain` | Shared identifiers, prices, quantities and listing rules |
 | `exchange-simulator/matching-engine` | Order book, matching logic and integration tests |
@@ -297,8 +334,9 @@ cargo run --release --offline -- bench
 cargo build --workspace --locked --offline
 python3 scripts/smoke.py
 python3 scripts/gateway.py
+python3 scripts/market_data.py
 ```
 
-The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. The gateway test uses ports 19600 and 19601 and deliberately restarts SIMX. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
+The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. The gateway test uses ports 19600 and 19601 and deliberately restarts SIMX. The market data test uses ports 19700 through 19702. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
 
 [MIT license](LICENSE)

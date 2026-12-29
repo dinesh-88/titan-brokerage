@@ -266,6 +266,9 @@ impl Recovery {
 }
 impl Link {
     fn save(&self, record: &str) -> io::Result<()> {
+        if self.profile.md {
+            return Ok(());
+        }
         if let Some(v) = &self.store {
             let mut state = v.lock().unwrap();
             let ms = state.time();
@@ -312,6 +315,9 @@ impl Link {
         }
         if get(f, 35) == "V" {
             return self.market_data(f, v);
+        }
+        if self.profile.md {
+            return Err("market data only");
         }
         let participant = &self.profile.name;
         let owner = &self.profile.owner;
@@ -489,6 +495,12 @@ fn connection(
                     "Y" => true,
                     _ => return Err(invalid()),
                 };
+                if !link.profile.md && get(&f, 9012) == "MD" {
+                    return Err(invalid());
+                }
+                if link.profile.md && (get(&f, 141) != "Y" || seq != 1) {
+                    return Err(invalid());
+                }
                 if get(&f, 141) == "Y" && seq == 1 {
                     link.save("@RESET")?;
                     link.rx = 0;
@@ -647,4 +659,13 @@ fn connection(
 }
 pub fn start(venue: Shared, require_keys: bool) -> io::Result<()> {
     sessions::start(venue, require_keys)
+}
+
+#[test]
+fn dedicated_feed_refuses_orders() {
+    let mut link = Link::default();
+    link.profile.md = true;
+    let mut venue = Venue::load(crate::venue::CONFIG, "ALP", false, None).unwrap();
+    let fields = Fields::from([(35, "D".to_string())]);
+    assert_eq!(link.order(&fields, &mut venue), Err("market data only"));
 }

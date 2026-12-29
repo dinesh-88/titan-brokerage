@@ -5,11 +5,14 @@ pub(super) struct Profile {
     pub name: String,
     pub source: String,
     pub owner: String,
+    pub md: bool,
     password: Option<String>,
 }
 impl Profile {
     fn binding(&self) -> String {
-        if self.name == self.source {
+        if self.md {
+            "MD".into()
+        } else if self.name == self.source {
             format!("TRADE {}", self.owner)
         } else {
             format!("COPY {}", self.source)
@@ -26,6 +29,11 @@ fn profiles(cfg: &str) -> io::Result<BTreeMap<String, Profile>> {
         let fields = row.split_whitespace().collect::<Vec<_>>();
         let mut p = Profile::default();
         let (name, password) = match fields.as_slice() {
+            [name, "MD", key] => {
+                p.md = true;
+                p.source = name.to_string();
+                (*name, *key)
+            }
             [name, "TRADE", tenant, account, key] => {
                 let owner = crate::owner(tenant, account).map_err(io::Error::other)?;
                 if owner.0 .0 == 0 {
@@ -41,7 +49,7 @@ fn profiles(cfg: &str) -> io::Result<BTreeMap<String, Profile>> {
             }
             _ => {
                 return Err(io::Error::other(
-                    "expected CompID TRADE tenant account key or CompID COPY source key",
+                    "expected CompID TRADE tenant account key or CompID COPY source key or CompID MD key",
                 ))
             }
         };
@@ -67,9 +75,10 @@ fn profiles(cfg: &str) -> io::Result<BTreeMap<String, Profile>> {
         }
     }
     if list.is_empty()
-        || list
-            .values()
-            .any(|p| list.get(&p.source).is_none_or(|s| s.source != s.name))
+        || list.values().any(|p| {
+            list.get(&p.source)
+                .is_none_or(|s| s.source != s.name || (s.md && !p.md))
+        })
     {
         return Err(io::Error::other("missing trading session"));
     }
@@ -134,7 +143,7 @@ pub(super) fn start(venue: Shared, require_keys: bool) -> io::Result<()> {
     }
     let input = match std::env::var_os("SIMX_FIX_CONFIG") {
         Some(path) => std::fs::read_to_string(path)?,
-        None => "BROKER TRADE 1 1 -".to_string(),
+        None => "BROKER TRADE 1 1 -\nTITAN_MD MD -".to_string(),
     };
     let config = profiles(&input)?;
     if require_keys && config.values().any(|p| p.password.is_none()) {
@@ -198,6 +207,8 @@ pub(super) fn start(venue: Shared, require_keys: bool) -> io::Result<()> {
 }
 #[test]
 fn validate_profiles() {
+    assert!(profiles("FEED MD -").is_ok());
+    assert!(profiles("FEED MD -\nC COPY FEED -").is_err());
     assert!(profiles("A TRADE 1 1 -\nB COPY A -").is_ok());
     for bad in [
         "A COPY B -",

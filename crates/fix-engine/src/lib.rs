@@ -120,3 +120,8 @@ fn fragmented_and_coalesced() {
     b[18] ^= 1;
     assert!(decode(&mut b).is_err());
 }
+
+/// SIMX incremental subscription with bid, ask and most recent trade.
+pub fn watch(symbol: &str) -> String {
+    format!("V|262={symbol}|263=1|264=5|265=1|267=3|269=0|269=1|269=2|146=1|55={symbol}")
+}
