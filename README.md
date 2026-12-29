@@ -22,7 +22,46 @@ cargo run -q --offline -- send WATCH BET
 
 Ctrl+C stops the foreground process. EXIT leaves the console. Closing a client leaves the venue running. The monitor refreshes once per second. Prices move when generated or submitted liquidity trades.
 
-### Listeners and configuration
+## Broker FIX gateway
+
+Build both binaries from the repository root. Start a manual SIMX market in terminal 1 for a deterministic two-broker example. Keep the same server and gateway journals together across restarts.
+
+```bash
+cargo build --workspace --release --locked --offline
+mkdir -p data
+SIMX_AUTO=0 SIMX_FIX_CONFIG=exchange-simulator/simulator/sessions.txt \
+SIMX_JOURNAL=data/market.journal target/release/titan-simulator
+```
+
+Run one command per additional terminal.
+
+```bash
+BROKER_ID=ALPHA target/release/titan-gateway
+BROKER_ID=BRAVO target/release/titan-gateway
+BROKER_ID=ALPHA_COPY BROKER_COPY=1 target/release/titan-gateway
+```
+
+Wait for READY in each terminal. Enter each line in the indicated gateway. Wait for the exchange response before the next step. These IDs assume fresh journals.
+
+| Terminal | Input | Expected response |
+| --- | --- | --- |
+| BRAVO | `WATCH ALP` | Initial snapshot (W), then pushed changes (X or W) |
+| ALPHA | `NEW 1 ALP SELL 100 10 DAY` | Resting limit order |
+| BRAVO | `NEW 1 ALP BUY 20 10 IOC` | Fill for 20 shares, also reported to ALPHA and ALPHA_COPY |
+| ALPHA | `REPLACE 2 1 ALP SELL 80 11 DAY` | New total 80, 60 remaining |
+| ALPHA | `CANCEL 3 2 ALP SELL` | Cancellation |
+| ALPHA | `STATUS 3 ALP` | Current order state |
+| BRAVO | `UNWATCH ALP` | Stop subscription |
+
+Type `QUIT` in each gateway for graceful logout. Use a fresh numeric ID for each new order, replacement and cancellation. The second ID on changes is the current ClOrdID. Supported limit durations are DAY, GTC, IOC, FOK, OPG and CLS. The CLI prints FIX fields with pipe separators. Look for 35=8 execution reports, 39 order status, 14 filled quantity and 151 remaining quantity.
+
+For a single session use the default BROKER identity with the default SIMX profile. SIMX_FIX_PORT defaults to 9001 on loopback. Supply BROKER_PASSWORD through the process environment when configured. Use BROKER_COPY=1 with a server-side COPY identity. Only use this plaintext SIMX profile on a trusted local machine.
+
+The gateway retries connections and restores active watches after a socket reconnect. Re-enter watches after restarting the gateway process. Only enter orders after READY. The gateway requests missing inbound reports within SIMX's resend window. It does not automatically resubmit uncertain orders. Check STATUS and drop copy after a disconnect. A single-step sequence mismatch can be corrected via SIMX's logon rejection with tag 789. Larger mismatches require checking the paired journals.
+
+BROKER_DATA defaults to data/gateway. Each port and identity has a sequence and message journal plus an exclusive lock directory. After an abrupt termination, confirm that the process is gone before removing its empty .lock directory. Keep journals private. They grow with traffic and sync each message to disk. Use a fresh BROKER_DATA directory with a fresh exchange journal for a separate experiment.
+
+## Simulator listeners and configuration
 
 All three sockets bind only to 127.0.0.1. Use a trusted development host. By default authentication is off and connections use plaintext. In default mode local users can submit orders, read activity across accounts and change market state.
 
@@ -213,6 +252,8 @@ cargo run --locked --offline -- ALP < exchange-simulator/simulator/demo.txt
 
 | Directory | Role |
 | --- | --- |
+| `crates/fix-engine` | Shared FIX framing, UTC timestamps and checksum validation |
+| `broker/exchange-gateway` | Interactive SIMX FIX initiator |
 | `crates/domain` | Shared identifiers, prices, quantities and listing rules |
 | `exchange-simulator/matching-engine` | Order book, matching logic and integration tests |
 | `exchange-simulator/simulator` | Command-line executable and demo input |
@@ -253,10 +294,11 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace --locked --offline
 cargo run --release --offline -- bench
-cargo build --locked --offline
+cargo build --workspace --locked --offline
 python3 scripts/smoke.py
+python3 scripts/gateway.py
 ```
 
-The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
+The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. The gateway test uses ports 19600 and 19601 and deliberately restarts SIMX. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
 
 [MIT license](LICENSE)

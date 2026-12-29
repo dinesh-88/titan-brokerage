@@ -6,3 +6,4 @@ edition = "2021"
 [dependencies]
 titan-domain = { path = "../../crates/domain" }
 titan-matching = { path = "../matching-engine" }
+titan-fix = { path = "../../crates/fix-engine" }

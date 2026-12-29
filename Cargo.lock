@@ -7,6 +7,17 @@ name = "titan-domain"
 version = "0.3.0"
 
 [[package]]
+name = "titan-fix"
+version = "0.1.0"
+
+[[package]]
+name = "titan-gateway"
+version = "0.1.0"
+dependencies = [
+ "titan-fix",
+]
+
+[[package]]
 name = "titan-matching"
 version = "0.3.0"
 dependencies = [
@@ -18,5 +29,6 @@ name = "titan-simulator"
 version = "0.4.0"
 dependencies = [
  "titan-domain",
+ "titan-fix",
  "titan-matching",
 ]

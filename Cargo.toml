@@ -1,7 +1,10 @@
 [workspace]
 members = [
+    "crates/fix-engine",
+    "broker/exchange-gateway",
     "crates/domain",
     "exchange-simulator/matching-engine",
     "exchange-simulator/simulator",
 ]
+default-members = ["exchange-simulator/simulator"]
 resolver = "2"
