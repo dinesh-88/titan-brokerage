@@ -170,6 +170,11 @@ impl Ticket {
                     extra = format!("|32={n}|31={}|880={}", f[7], f[3]);
                     'F'
                 }
+                "REDUCE" => {
+                    self.total -= f[4].parse::<u64>().unwrap();
+                    extra = "|58=Self trade prevention".into();
+                    '5'
+                }
                 "REPLACE" => {
                     self.total = f[4].parse().unwrap();
                     extra = format!("|41={}|44={}", self.prior, f[5]);

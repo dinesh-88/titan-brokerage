@@ -1,4 +1,5 @@
 //! Local simulator protocol. One command per line, one response per line.
+use crate::access::{Access, Connection};
 use crate::venue::{Venue as Session, CONFIG};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -9,7 +10,8 @@ use std::{
 };
 
 const MAX_LINE: u64 = 1024;
-fn handle(mut stream: TcpStream, session: Arc<Mutex<Session>>) -> io::Result<()> {
+fn handle(mut stream: TcpStream, session: Arc<Mutex<Session>>, access: &Access) -> io::Result<()> {
+    let mut client = Connection::new(access, &session);
     stream.set_write_timeout(Some(Duration::from_secs(8)))?;
     stream.set_read_timeout(Some(Duration::from_secs(300)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -26,12 +28,16 @@ fn handle(mut stream: TcpStream, session: Arc<Mutex<Session>>) -> io::Result<()>
         if text == "DISCONNECT" {
             return Ok(());
         }
-        if text.starts_with("WATCH ") {
-            return watch(stream, session, text);
+        if let Some(reply) = client.control(text) {
+            writeln!(stream, "{reply}")?;
+            continue;
+        }
+        if text.starts_with("WATCH ") && client.admin() {
+            return watch(stream, session.clone(), text);
         }
         let (reply, delay) = {
             let mut state = session.lock().unwrap();
-            (state.request(text), state.delay)
+            (client.request(&mut state, text), state.delay)
         };
         thread::sleep(Duration::from_millis(delay));
         writeln!(stream, "{reply}")?;
@@ -55,9 +61,14 @@ pub fn serve(symbol: Option<&str>) -> io::Result<()> {
         std::env::var("SIMX_JOURNAL").ok().as_deref(),
     )
     .map_err(io::Error::other)?;
+    let access = Arc::new(Access::load()?);
     let session = Arc::new(Mutex::new(state));
     crate::dashboard::start(session.clone())?;
-    crate::fix::start(session.clone())?;
+    if access.enabled() {
+        println!("Native authentication enabled. FIX listener disabled.");
+    } else {
+        crate::fix::start(session.clone())?;
+    }
     let tick = std::env::var("SIMX_TICK_MS")
         .unwrap_or_else(|_| "1000".into())
         .parse::<u64>()
@@ -66,9 +77,26 @@ pub fn serve(symbol: Option<&str>) -> io::Result<()> {
         return Err(io::Error::other("tick must be 50..60000 ms"));
     }
     let clock = session.clone();
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(tick));
-        clock.lock().unwrap().pulse()
+    thread::spawn(move || {
+        let interval = Duration::from_millis(tick);
+        let mut next = std::time::Instant::now() + interval;
+        loop {
+            thread::sleep(
+                next.saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(50)),
+            );
+            let mut v = clock.lock().unwrap();
+            let ms = v.time();
+            if !v.failed {
+                if let Err(e) = v.sweep(ms) {
+                    eprintln!("expiry: {e}")
+                }
+            }
+            if std::time::Instant::now() >= next {
+                v.pulse();
+                next = std::time::Instant::now() + interval
+            }
+        }
     });
     println!("SIMX default {default} listening on 127.0.0.1:{addr}. Ctrl+C to stop.");
     for incoming in listener.incoming() {
@@ -85,8 +113,9 @@ pub fn serve(symbol: Option<&str>) -> io::Result<()> {
             continue;
         }
         let shared = session.clone();
+        let access = access.clone();
         if let Err(e) = thread::Builder::new().spawn(move || {
-            if let Err(e) = handle(stream, shared) {
+            if let Err(e) = handle(stream, shared, &access) {
                 eprintln!("connection: {e}")
             }
         }) {
@@ -110,6 +139,17 @@ pub fn send(line: String) -> io::Result<()> {
             .map_err(io::Error::other)?,
     ))?;
     stream.set_read_timeout(Some(Duration::from_secs(8)))?;
+    if let Ok(token) = std::env::var("SIMX_TOKEN") {
+        if token.split_whitespace().count() != 1 || token.trim() != token {
+            return Err(io::Error::other("invalid token"));
+        }
+        writeln!(stream, "AUTH {token}")?;
+        let mut reply = String::new();
+        BufReader::new(&stream).read_line(&mut reply)?;
+        if reply.trim() != "OK AUTH" {
+            return Err(io::Error::other("authentication failed"));
+        }
+    }
     writeln!(stream, "{line}")?;
     if line.starts_with("WATCH ") {
         stream.set_read_timeout(None)?;
@@ -137,7 +177,7 @@ fn reconnect_and_match() {
     ));
     let server = thread::spawn(move || {
         for stream in listener.incoming().take(2) {
-            handle(stream.unwrap(), session.clone()).unwrap()
+            handle(stream.unwrap(), session.clone(), &Access::default()).unwrap()
         }
     });
     let query = |text: &str| {

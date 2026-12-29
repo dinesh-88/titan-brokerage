@@ -24,7 +24,7 @@ Ctrl+C stops the foreground process. EXIT leaves the console. Closing a client l
 
 ### Listeners and configuration
 
-All three sockets bind only to 127.0.0.1. Use a trusted development host. There is no authentication or encryption. Local users can submit orders, read activity across accounts and change market state.
+All three sockets bind only to 127.0.0.1. Use a trusted development host. By default authentication is off and connections use plaintext. In default mode local users can submit orders, read activity across accounts and change market state.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
@@ -62,14 +62,75 @@ Expect a 40-share trade at 9.90, 60 resting at 10.00, then an empty book. Prefix
 | INFO, QUOTE, DEPTH, ORDERS, STOPS, ORDER id | Rules, OHLCV and VWAP, depth, live orders, pending stops, or order events |
 | TRADES, BARS | Last 100 trades and 120 active minute bars. Times use elapsed virtual minutes. VWAP truncates to cents. |
 | HALT, RESUME | Block new orders and changes while permitting cancellations |
-| AUCTION, INDICATIVE, UNCROSS | Collect DAY limits, inspect indicative volume and price, then cross and resume continuous trading |
-| CLOSE, OPEN | Expire outstanding orders and stops, then reopen with fresh statistics |
+| AUCTION, INDICATIVE, UNCROSS | Collect eligible limits, inspect indicative volume and price, then cross and resume continuous trading |
+| CLOSE, OPEN | Expire DAY orders and waiting stops, then reopen with fresh statistics |
 | AUTO ON, AUTO OFF, TICK | Enable generation, withdraw generated quotes, or run one batch |
 | PING, STATUS | Global liveness, virtual time and symbols |
 | PAUSE, STEP ms, PLAY | Freeze the clock and automatic flow, advance at most one day per step, resume. Manual orders remain enabled. |
 | DELAY ms, DISCONNECT | Delay native command replies by 0 to 5000 ms, or close the requesting socket without replying |
 
-Use one alternative wherever a slash separates choices. Tenant 0 is reserved. Native IDs must be below 2^62 and unique for the book lifetime, including across CLOSE and OPEN. Pending stops can be cancelled and re-entered. Triggered orders execute after the initiating command or tick batch in stop submission order. A crossed auction uses maximum volume, minimum imbalance, closest price to the simulated midpoint, then lower price among submitted levels. Crossing self-orders are rejected during collection. Use UNCROSS then CLOSE for a closing auction.
+Use one alternative wherever a slash separates choices. Tenant 0 is reserved. Native IDs must be below 2^62 and unique for the book lifetime, including across CLOSE and OPEN. Use AMENDSTOP to modify a pending stop. Triggered orders execute after the initiating command or tick batch in stop submission order. A crossed auction uses maximum volume, minimum imbalance, closest price to the simulated midpoint, then lower price among submitted levels. Crossing self-orders are rejected during collection. Use UNCROSS then CLOSE for a closing auction.
+
+### Order duration and changes
+
+The native server accepts the original DAY, IOC, FOK and MARKET shorthand. For explicit instructions put the type and duration after the price. The price on a market order is its worst acceptable execution price.
+
+| Example suffix | Behavior |
+| --- | --- |
+| `LIMIT DAY` | Expire at CLOSE. |
+| `LIMIT GTC` | Retain across CLOSE and OPEN until cancelled or executed. |
+| `LIMIT GTD 60000` or `LIMIT GTT 60000` | Expire at absolute virtual millisecond 60000, including across sessions. Both are simulator deadlines, independent of civil dates. Check STATUS for the current time. |
+| `LIMIT OPG` or `LIMIT CLS` | Enter during AUCTION OPEN or AUCTION CLOSE respectively. UNCROSS expires the unfilled balance. |
+| `LIMIT IOC` or `MARKET IOC` | Fill immediately within the price bound and cancel the remainder. MARKET alone means MARKET IOC. |
+| `LIMIT FOK` or `MARKET FOK` | Execute the full quantity immediately or cancel without changing resting liquidity. |
+
+REPLACE accepts an optional duration. For example, `ALP REPLACE 2 1 102 15 10.50 DAY` sets the total to 15 including prior fills. Omission retains the original duration. A duration change, price change or size increase loses queue priority. A reduction alone keeps priority. Use CANCEL when no more shares should trade. The side and order type cannot change.
+
+AMENDSTOP has the same arguments as STOP. It validates before replacing the pending instruction and moves it to the back of the trigger queue. Owner, side and mode must match. Stops last until triggered, cancelled or closed.
+
+### Exchange controls
+
+Run this isolated example to see a breaker, expiry, stop amendment, tenant kill and closing auction without affecting any running server.
+
+```bash
+cargo run --locked --offline -- scenario < exchange-simulator/simulator/controls.txt
+```
+
+Prefix commands with the symbol. Run `ALP LIMITS` to inspect current settings. The six optional numerical controls default to zero (disabled). Set all six together. For example, `ALP LIMITS 100000 10 20 100 1000 500` applies these settings in order.
+
+| Field | Example effect |
+| --- | --- |
+| Notional cents | Requested total times price or protection cannot exceed 100000 cents. |
+| Open order cap | At 10 resting and waiting orders per tenant, reject fresh submissions. |
+| Entry rate | Up to 20 accepted submissions and amendments per tenant per fixed simulated second. Rejections and cancels consume no slots. |
+| Order-to-trade factor | At most 100 accepted entries and amendments times (1 + tenant fills) since opening. |
+| Collar in basis points | Order and trigger prices must be within 10% of the last trade, initially the simulated midpoint. |
+| Breaker in basis points | A trade moving at least 5% from the pre-batch reference starts a volatility auction after the batch. Inspect INDICATIVE and issue UNCROSS to resume. |
+
+These are simulator rules. Numeric entry checks apply to participant flow, with synthetic liquidity outside the participant limits. A limit change affects subsequent requests. Cancellations remain available. No orders are reversed by a breaker. Automatic quoting pauses during collection.
+
+| Operator command | Scope and effect |
+| --- | --- |
+| `ALP SUSPEND`, `ALP UNSUSPEND` | Stop entry and withdraw synthetic quotes. Return to the preceding open or halted state. |
+| `ALP MASSCANCEL 7` | Cancel tenant 7's resting orders and pending stops without blocking re-entry. |
+| `ALP KILL 7`, `ALP ENABLE 7` | Cancel and disable tenant 7, then explicitly permit new entries. |
+| `VENUE KILL ALL`, `VENUE ENABLE ALL` | Stop and clear every book, then lift that block. Prior orders stay cancelled. |
+| `ALP STP INCOMING` | Cancel incoming remainder on self-cross (default). RESTING removes the conflicting resting order. BOTH cancels both. DECREMENT reduces both sides by the overlap without a trade. |
+| `ALP GROUP 7 11 3` | Assign tenant 7 account 11 to group 3. Within a tenant, accounts sharing a nonzero group cannot trade together. Zero removes the assignment. Cancel resting orders before regrouping. |
+
+KILL, ENABLE and MASSCANCEL accept either a symbol or VENUE and either a tenant number or ALL. Release each block at the scope where it was applied. A symbol-level ENABLE cannot override a venue kill. The two auction phases are explicit. Run UNCROSS before CLOSE.
+
+### Local account access and disconnects
+
+For optional native authentication, create a private file under the ignored data directory with one entry per line. Use a distinct 16–256 byte token without whitespace per entry, followed by either ADMIN or a numeric tenant and account. At least one administrator is required. Set file permissions to owner-only. Keep local test tokens out of the repository.
+
+```bash
+SIMX_ACCESS_FILE=data/participants.key cargo run --offline
+```
+
+Set SIMX_TOKEN in the client environment for the send command and Bash console. On a persistent TCP connection, send `AUTH token` first. An account can submit, amend and cancel its own orders and query public quotes. Controls, full histories and WATCH are restricted to operators. This local test mode uses plaintext loopback traffic, leaves the read-only market dashboard public on loopback and disables the separate FIX listener. Set SIMX_WEB_PORT=0 to disable the dashboard.
+
+On a persistent native socket, `COD ON` cancels orders and stops accepted on that socket after opt-in when the connection is detected closed, including an idle timeout. `COD OFF` clears the pending cleanup list. COD is off by default. The send CLI uses a new socket per invocation. A process crash does not run disconnect cleanup.
 
 ### Streaming and replay
 
@@ -149,7 +210,7 @@ ms CANCEL tenant account id
 ms CLOSE
 ```
 
-Order IDs are unique across the session. REPLACE totals include previous fills and must exceed filled quantity. Use CANCEL to remove the remainder. Invalid input stops execution with a line number. CLOSE expires outstanding orders. Start a new process for another session.
+Order IDs are unique across the session. REPLACE totals include previous fills and must exceed filled quantity. Use CANCEL to remove the remainder. Invalid input stops execution with a line number. CLOSE expires DAY orders. Start a new process for another session.
 
 DAY limits rest until matched, cancelled or expired. IOC cancels any remainder. FOK requires enough eligible quantity for the entire order. MARKET requires a worst acceptable price and never rests. Orders from the same tenant and account cannot trade with each other.
 

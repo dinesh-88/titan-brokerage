@@ -21,9 +21,12 @@ def command(text):
 
 
 @contextmanager
-def server(journal):
+def server(journal, access=None):
     env = dict(os.environ, SIMX_PORT="19500", SIMX_FIX_PORT="19501",
                SIMX_WEB_PORT="19502", SIMX_AUTO="0", SIMX_JOURNAL=str(journal))
+    env.pop("SIMX_ACCESS_FILE", None)
+    if access:
+        env["SIMX_ACCESS_FILE"] = str(access)
     proc = subprocess.Popen(["target/debug/titan-simulator"], env=env,
                             stdin=subprocess.DEVNULL)
     try:
@@ -31,7 +34,7 @@ def server(journal):
             if proc.poll() is not None:
                 raise RuntimeError("simulator failed to start")
             try:
-                if command("PING") == "OK PONG":
+                if command("PING") == ("ERR authentication required" if access else "OK PONG"):
                     break
             except OSError:
                 time.sleep(0.03)
@@ -126,4 +129,33 @@ with tempfile.TemporaryDirectory() as temp:
         time.sleep(1.3)
         assert command("BET QUOTE") != before
         assert command("BET QUOTE").split()[1] != "1"
-print("FIX, stream, dashboard, reconnect, restart and automatic trading passed")
+
+    rules = Path(temp) / "rules.journal"
+    with server(rules):
+        assert command("PAUSE") == "OK PAUSE"
+        now = int(command("STATUS").split()[1].split("=")[1])
+        assert command(f"NEW 7 9 1 BUY 10 10 GTD {now+500}").startswith("OK")
+        assert command("NEW 8 9 2 BUY 10 9 GTC").startswith("OK")
+        assert command("VENUE KILL 7").startswith("OK")
+        assert command(f"NEW 9 9 3 BUY 10 8 GTT {now+500}").startswith("OK")
+        assert command("STEP 500").startswith("OK")
+    with server(rules):
+        assert "EXPIRE 3" in command("ORDER 3")
+        assert command("DEPTH") == "OK Buy [10@9.00] Sell []"
+        assert command("BET NEW 7 9 1 BUY 1 10 DAY").startswith("ERR")
+        assert command("VENUE ENABLE 7").startswith("OK")
+        assert command("BET NEW 7 9 1 BUY 1 10 DAY").startswith("OK")
+
+    access = Path(temp) / "local.key"
+    access.write_text("test-only-admin-credential ADMIN\ntest-only-account-credential 8 9\n")
+    with server(Path(temp) / "access.journal", access):
+        assert command("ALP QUOTE").startswith("ERR")
+        with connect(19500) as client:
+            client.sendall(b"AUTH test-only-account-credential\nCOD ON\nALP KILL ALL\n"
+                           b"NEW 8 7 1 BUY 1 10 DAY\nNEW 8 9 2 BUY 1 10 DAY\nDISCONNECT\n")
+            response = client.makefile("rb").read().splitlines()
+            assert [r.split()[0] for r in response] == [b"OK", b"OK", b"ERR", b"ERR", b"OK"]
+        with connect(19500) as admin:
+            admin.sendall(b"AUTH test-only-admin-credential\nORDER 2\nDISCONNECT\n")
+            assert b"CANCEL 2" in admin.makefile("rb").read()
+print("FIX, stream, dashboard, replay, exchange controls and native access passed")

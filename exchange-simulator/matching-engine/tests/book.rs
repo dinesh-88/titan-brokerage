@@ -1,6 +1,6 @@
 use titan_domain::*;
 use titan_matching::*;
-use Policy::*;
+
 use Side::*;
 fn owner(a: u64) -> Owner {
     Owner(Tenant(1), Account(a))
@@ -12,7 +12,7 @@ fn order(id: u64, s: Side, n: u32, p: &str) -> Order {
         side: s,
         qty: Qty::new(n).unwrap(),
         price: p.parse().unwrap(),
-        policy: Day,
+        policy: Policy::DAY,
     }
 }
 fn book() -> Book {
@@ -29,13 +29,13 @@ fn fifo_partial_and_fok() {
     let before = b.depth(Sell);
     assert_eq!(before, vec![("10".parse().unwrap(), 20)]);
     b.submit(Order {
-        policy: Fok,
+        policy: Policy::FOK,
         ..order(4, Buy, 21, "10")
     })
     .unwrap();
     assert_eq!(b.depth(Sell), before);
     b.submit(Order {
-        policy: Fok,
+        policy: Policy::FOK,
         ..order(5, Buy, 20, "10")
     })
     .unwrap();
@@ -87,7 +87,7 @@ fn self_match_blocks_fok_and_cancels_residual() {
     let mut b = book();
     b.submit(order(1, Sell, 1, "9")).unwrap();
     b.submit(order(2, Sell, 2, "10")).unwrap();
-    for (i, policy) in [(3, Fok), (4, Day)] {
+    for (i, policy) in [(3, Policy::FOK), (4, Policy::DAY)] {
         b.submit(Order {
             owner: owner(2),
             policy,
@@ -101,7 +101,7 @@ fn self_match_blocks_fok_and_cancels_residual() {
 }
 #[test]
 fn sweep_with_protection() {
-    for policy in [ProtectedMarket, Ioc] {
+    for policy in [Policy::MARKET, Policy::IOC] {
         let mut b = book();
         for i in [11, 9, 10] {
             b.submit(order(i, Sell, 2, &i.to_string())).unwrap();

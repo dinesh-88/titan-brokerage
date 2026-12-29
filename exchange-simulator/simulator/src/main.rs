@@ -1,3 +1,4 @@
+mod access;
 mod dashboard;
 mod fix;
 mod market;
@@ -16,12 +17,32 @@ fn owner(t: &str, a: &str) -> Result<Owner, &'static str> {
 fn qty(s: &str) -> Result<Qty, &'static str> {
     Qty::new(s.parse().map_err(|_| "invalid quantity")?)
 }
+fn terms(fields: &[&str]) -> Result<Policy, &'static str> {
+    use TimeInForce::*;
+    let (kind, rest) = match fields {
+        ["MARKET"] => return Ok(Policy::MARKET),
+        ["MARKET", tail @ ..] => (OrderType::Market, tail),
+        ["LIMIT", tail @ ..] => (OrderType::Limit, tail),
+        other => (OrderType::Limit, other),
+    };
+    let tif = match rest {
+        ["DAY"] => Day,
+        ["IOC"] => Ioc,
+        ["FOK"] => Fok,
+        ["GTC"] => Gtc,
+        ["GTD" | "GTT", end] => Until(number(end)?),
+        ["OPG"] => Opening,
+        ["CLS"] => Closing,
+        _ => return Err("invalid order type or time in force"),
+    };
+    Ok(Policy { kind, tif })
+}
 fn command(book: &mut Book, line: &str) -> Result<Vec<String>, &'static str> {
     let parts: Vec<_> = line.split_whitespace().collect();
     let (time, args) = parts.split_first().ok_or("missing timestamp")?;
     book.set_time(number(time)?)?;
     match args {
-        ["NEW", t, a, id, side, q, p, policy] => book.submit(Order {
+        ["NEW", t, a, id, side, q, p, policy @ ..] => book.submit(Order {
             id: OrderId(number(id)?),
             owner: owner(t, a)?,
             side: match *side {
@@ -31,17 +52,26 @@ fn command(book: &mut Book, line: &str) -> Result<Vec<String>, &'static str> {
             },
             qty: qty(q)?,
             price: p.parse()?,
-            policy: match *policy {
-                "DAY" => Policy::Day,
-                "IOC" => Policy::Ioc,
-                "FOK" => Policy::Fok,
-                "MARKET" => Policy::ProtectedMarket,
-                _ => return Err("invalid policy"),
-            },
+            policy: terms(policy)?,
         }),
         ["CANCEL", t, a, id] => book.cancel(owner(t, a)?, OrderId(number(id)?)),
-        ["REPLACE", t, a, id, q, p] => {
-            book.replace(owner(t, a)?, OrderId(number(id)?), qty(q)?, p.parse()?)
+        ["REPLACE", t, a, id, q, p, tail @ ..] => {
+            let change = if tail.is_empty() {
+                None
+            } else {
+                let p = terms(tail)?;
+                if p.kind != OrderType::Limit {
+                    return Err("cannot change order type");
+                }
+                Some(p)
+            };
+            book.amend(
+                owner(t, a)?,
+                OrderId(number(id)?),
+                qty(q)?,
+                p.parse()?,
+                change,
+            )
         }
         ["CLOSE"] => Ok(book.close()),
         _ => Err("invalid command"),
@@ -53,6 +83,13 @@ fn run(reader: impl BufRead, listing: Listing) -> Result<(), String> {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
+        }
+        let at = number(line.split_whitespace().next().unwrap())
+            .map_err(|e| format!("line {}: {e}", i + 1))?;
+        book.set_time(at)
+            .map_err(|e| format!("line {}: {e}", i + 1))?;
+        for event in book.expire_due() {
+            println!("{event}")
         }
         for event in command(&mut book, &line).map_err(|e| format!("line {}: {e}", i + 1))? {
             println!("{event}")
@@ -81,7 +118,7 @@ fn bench() {
                 qty: Qty::new(1).unwrap(),
                 price: "10".parse().unwrap(),
                 side: if buy { Side::Buy } else { Side::Sell },
-                policy: Policy::Day,
+                policy: Policy::DAY,
             })
             .unwrap();
         std::hint::black_box(events);

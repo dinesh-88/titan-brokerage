@@ -1,5 +1,5 @@
 //! Single-session SIMX book. IDs are unique across owners within a book.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use titan_domain::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -7,11 +7,59 @@ pub enum Side {
     Sell,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Policy {
+pub enum OrderType {
+    Limit,
+    Market,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeInForce {
     Day,
     Ioc,
     Fok,
-    ProtectedMarket,
+    Gtc,
+    Until(u64),
+    Opening,
+    Closing,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    pub kind: OrderType,
+    pub tif: TimeInForce,
+}
+impl Policy {
+    pub const fn limit(tif: TimeInForce) -> Self {
+        Self {
+            kind: OrderType::Limit,
+            tif,
+        }
+    }
+    pub const DAY: Self = Self::limit(TimeInForce::Day);
+    pub const IOC: Self = Self::limit(TimeInForce::Ioc);
+    pub const FOK: Self = Self::limit(TimeInForce::Fok);
+    pub const MARKET: Self = Self {
+        kind: OrderType::Market,
+        tif: TimeInForce::Ioc,
+    };
+    fn validate(self, clock: u64, auction: bool) -> Result<(), &'static str> {
+        use TimeInForce::*;
+        if self.kind == OrderType::Market && !matches!(self.tif, Ioc | Fok) {
+            return Err("market requires IOC or FOK");
+        }
+        match self.tif {
+            Until(end) if end <= clock => Err("expiry must be in the future"),
+            Ioc | Fok if auction => Err("immediate order during auction"),
+            Opening | Closing if !auction => Err("auction-only order"),
+            _ => Ok(()),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Stp {
+    #[default]
+    Incoming,
+    Resting,
+    Both,
+    Decrement,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Order {
@@ -44,12 +92,15 @@ pub struct Book {
     asks: Queue,
     index: HashMap<OrderId, (Side, Key)>,
     seen: HashSet<OrderId>,
+    deadlines: BTreeSet<(u64, OrderId)>,
     generated: Option<u64>,
     clock: u64,
     seq: u64,
     trades: u64,
     closed: bool,
     auction: bool,
+    pub stp: Stp,
+    groups: HashMap<(Tenant, Account), u64>,
 }
 impl Book {
     pub fn new(listing: Listing) -> Self {
@@ -59,13 +110,35 @@ impl Book {
             asks: Queue::new(),
             index: HashMap::new(),
             seen: HashSet::new(),
+            deadlines: BTreeSet::new(),
             generated: None,
             clock: 0,
             seq: 0,
             trades: 0,
             closed: false,
             auction: false,
+            stp: Stp::Incoming,
+            groups: HashMap::new(),
         }
+    }
+    pub fn group(&mut self, owner: Owner, group: u64) -> Result<(), &'static str> {
+        if self.resting().any(|r| r.order.owner == owner) {
+            return Err("cancel active orders before regrouping");
+        }
+        if group == 0 {
+            self.groups.remove(&(owner.0, owner.1));
+        } else {
+            self.groups.insert((owner.0, owner.1), group);
+        }
+        Ok(())
+    }
+    fn related(&self, a: Owner, b: Owner) -> bool {
+        a == b
+            || (a.0 == b.0
+                && self
+                    .groups
+                    .get(&(a.0, a.1))
+                    .is_some_and(|g| Some(g) == self.groups.get(&(b.0, b.1))))
     }
     pub fn set_time(&mut self, ms: u64) -> Result<(), &'static str> {
         if ms < self.clock {
@@ -121,7 +194,10 @@ impl Book {
     }
     fn remove(&mut self, id: OrderId) {
         let (s, k) = self.index.remove(&id).unwrap();
-        self.queue_mut(s).remove(&k);
+        let removed = self.queue_mut(s).remove(&k).unwrap();
+        if let TimeInForce::Until(at) = removed.order.policy.tif {
+            self.deadlines.remove(&(at, id));
+        }
     }
     /// Reserve the upper half of the ID space for monotonically increasing
     /// synthetic flow. Only a high-water mark is needed for duplicate checks.
@@ -136,10 +212,8 @@ impl Book {
             return Err("closed");
         }
         self.listing.validate(o.price)?;
+        o.policy.validate(self.clock, self.auction)?;
         if self.auction {
-            if o.policy != Policy::Day {
-                return Err("auction requires DAY");
-            }
             self.check_cross(o.owner, o.side, o.price)?;
         }
         if let Some(last) = self.generated.as_mut().filter(|_| o.id.0 >= 1 << 63) {
@@ -155,7 +229,7 @@ impl Book {
         self.execute(o, o.qty.get(), &mut out);
         Ok(out)
     }
-    fn execute(&mut self, o: Order, mut left: u32, out: &mut Vec<String>) {
+    fn execute(&mut self, mut o: Order, mut left: u32, out: &mut Vec<String>) {
         let opposite = if o.side == Side::Buy {
             Side::Sell
         } else {
@@ -163,14 +237,17 @@ impl Book {
         };
         let bound = key(opposite, o.price);
         // Probe without mutation. Self-trade prevention ends the eligible prefix.
-        if o.policy == Policy::Fok {
+        if o.policy.tif == TimeInForce::Fok {
             let mut need = left;
             for r in self
                 .queue(opposite)
                 .range(..=(bound, u64::MAX))
                 .map(|(_, r)| r)
             {
-                if r.order.owner == o.owner {
+                if self.related(r.order.owner, o.owner) {
+                    if self.stp == Stp::Resting {
+                        continue;
+                    }
                     break;
                 }
                 need = need.saturating_sub(r.remaining);
@@ -190,7 +267,38 @@ impl Book {
             if k.0 > bound {
                 break;
             }
-            if maker.order.owner == o.owner {
+            if self.related(maker.order.owner, o.owner) {
+                let id = maker.order.id;
+                if self.stp == Stp::Decrement {
+                    let n = left.min(maker.remaining);
+                    for (order, rem) in [(id, maker.remaining), (o.id, left)] {
+                        if rem == n {
+                            self.event(out, format!("CANCEL {} {n} SELF", order.0))
+                        } else {
+                            self.event(out, format!("REDUCE {} {n} SELF", order.0))
+                        }
+                    }
+                    if maker.remaining == n {
+                        self.remove(id)
+                    } else {
+                        let r = self.queue_mut(opposite).get_mut(&k).unwrap();
+                        r.remaining -= n;
+                        r.order.qty = Qty::new(r.order.qty.get() - n).unwrap();
+                    }
+                    left -= n;
+                    if left == 0 {
+                        return;
+                    }
+                    o.qty = Qty::new(o.qty.get() - n).unwrap();
+                    continue;
+                }
+                if matches!(self.stp, Stp::Resting | Stp::Both) {
+                    self.remove(id);
+                    self.event(out, format!("CANCEL {} {} SELF", id.0, maker.remaining));
+                    if self.stp == Stp::Resting {
+                        continue;
+                    }
+                }
                 self.event(out, format!("CANCEL {} {left} SELF", o.id.0));
                 return;
             }
@@ -212,10 +320,13 @@ impl Book {
             );
         }
         if left > 0 {
-            if o.policy == Policy::Day {
+            if !matches!(o.policy.tif, TimeInForce::Ioc | TimeInForce::Fok) {
                 self.event(out, format!("REST {} {left} {}", o.id.0, o.price));
                 let k = (key(o.side, o.price), self.seq);
                 self.index.insert(o.id, (o.side, k));
+                if let TimeInForce::Until(at) = o.policy.tif {
+                    self.deadlines.insert((at, o.id));
+                }
                 self.queue_mut(o.side).insert(
                     k,
                     Resting {
@@ -234,10 +345,24 @@ impl Book {
             .ok_or("unknown order")
     }
     pub fn cancel(&mut self, owner: Owner, id: OrderId) -> Result<Vec<String>, &'static str> {
+        self.cancel_with_reason(owner, id, "USER")
+    }
+    pub fn mass_cancel(&mut self, owner: Owner, id: OrderId) -> Result<Vec<String>, &'static str> {
+        self.cancel_with_reason(owner, id, "MASS")
+    }
+    fn cancel_with_reason(
+        &mut self,
+        owner: Owner,
+        id: OrderId,
+        reason: &str,
+    ) -> Result<Vec<String>, &'static str> {
         let r = self.owned(owner, id)?;
         self.remove(id);
         let mut out = vec![];
-        self.event(&mut out, format!("CANCEL {} {} USER", id.0, r.remaining));
+        self.event(
+            &mut out,
+            format!("CANCEL {} {} {reason}", id.0, r.remaining),
+        );
         Ok(out)
     }
     /// Quantity is the replacement total including previous fills.
@@ -248,7 +373,25 @@ impl Book {
         qty: Qty,
         price: Price,
     ) -> Result<Vec<String>, &'static str> {
+        self.amend(owner, id, qty, price, None)
+    }
+    pub fn amend(
+        &mut self,
+        owner: Owner,
+        id: OrderId,
+        qty: Qty,
+        price: Price,
+        policy: Option<Policy>,
+    ) -> Result<Vec<String>, &'static str> {
+        if self.closed {
+            return Err("closed");
+        }
         let r = self.owned(owner, id)?;
+        let policy = policy.unwrap_or(r.order.policy);
+        if policy.kind != r.order.policy.kind {
+            return Err("cannot change order type");
+        }
+        policy.validate(self.clock, self.auction)?;
         self.listing.validate(price)?;
         if self.auction {
             self.check_cross(owner, r.order.side, price)?;
@@ -261,11 +404,12 @@ impl Book {
         let o = Order {
             qty,
             price,
+            policy,
             ..r.order
         };
         let mut out = vec![];
         self.event(&mut out, format!("REPLACE {} {} {price}", id.0, qty.get()));
-        if price == r.order.price && left <= r.remaining {
+        if policy == r.order.policy && price == r.order.price && left <= r.remaining {
             let (s, k) = self.index[&id];
             self.queue_mut(s).insert(
                 k,
@@ -280,16 +424,33 @@ impl Book {
         }
         Ok(out)
     }
-    pub fn close(&mut self) -> Vec<String> {
-        let ids: Vec<_> = self
-            .bids
-            .values()
-            .chain(self.asks.values())
-            .map(|r| r.order.id)
-            .collect();
+    pub fn due(&self, ms: u64) -> bool {
+        self.deadlines.first().is_some_and(|(at, _)| *at <= ms)
+    }
+    pub fn expire_due(&mut self) -> Vec<String> {
         let mut out = vec![];
+        while let Some(&(at, id)) = self.deadlines.first() {
+            if at > self.clock {
+                break;
+            }
+            let n = self.lookup(id).unwrap().remaining;
+            self.remove(id);
+            self.event(&mut out, format!("EXPIRE {} {n}", id.0));
+        }
+        out
+    }
+    pub fn close(&mut self) -> Vec<String> {
         self.auction = false;
         self.closed = true;
+        self.expire(|tif| !matches!(tif, TimeInForce::Gtc | TimeInForce::Until(_)))
+    }
+    fn expire(&mut self, predicate: impl Fn(TimeInForce) -> bool) -> Vec<String> {
+        let ids = self
+            .resting()
+            .filter(|r| predicate(r.order.policy.tif))
+            .map(|r| r.order.id)
+            .collect::<Vec<_>>();
+        let mut out = vec![];
         for id in ids {
             let n = self.lookup(id).unwrap().remaining;
             self.remove(id);
@@ -311,7 +472,7 @@ impl Book {
         if self
             .queue(opp)
             .range(..=(key(opp, price), u64::MAX))
-            .any(|(_, r)| r.order.owner == owner)
+            .any(|(_, r)| self.related(r.order.owner, owner))
         {
             return Err("auction self-cross");
         }
@@ -376,6 +537,7 @@ impl Book {
                 );
             }
         }
+        out.extend(self.expire(|t| matches!(t, TimeInForce::Opening | TimeInForce::Closing)));
         out
     }
 }
