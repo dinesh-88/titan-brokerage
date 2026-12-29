@@ -110,7 +110,7 @@ impl Link {
         {
             return Err("unsupported subscription");
         }
-        if self.subscriptions.contains_key(req) || self.subscriptions.len() >= 64 {
+        if self.subscriptions.contains_key(req) || self.subscriptions.len() >= 1024 {
             return Err("duplicate or excess subscription");
         }
         let symbol = get(f, 55);

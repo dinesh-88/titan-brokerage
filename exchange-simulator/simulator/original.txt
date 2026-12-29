@@ -1,0 +1,3 @@
+# symbol tick_cents lot maximum minimum_price midpoint maximum_price seed
+ALP 1 1 1000000 1.00 10.00 1000.00 42
+BET 5 1 1000000 1.00 25.00 1000.00 99

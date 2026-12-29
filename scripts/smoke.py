@@ -21,9 +21,10 @@ def command(text):
 
 
 @contextmanager
-def server(journal, access=None, sessions=None):
+def server(journal, access=None, sessions=None, auto="0"):
     env = dict(os.environ, SIMX_PORT="19500", SIMX_FIX_PORT="19501",
-               SIMX_WEB_PORT="19502", SIMX_AUTO="0", SIMX_JOURNAL=str(journal))
+               SIMX_WEB_PORT="19502", SIMX_AUTO=auto, SIMX_JOURNAL=str(journal))
+    env.pop("SIMX_CONFIG", None)
     env.pop("SIMX_ACCESS_FILE", None)
     env.pop("SIMX_FIX_CONFIG", None)
     if sessions:
@@ -296,3 +297,25 @@ def disconnect_test(folder):
 with tempfile.TemporaryDirectory() as temp:
     disconnect_test(Path(temp))
 print("Combined local authentication and FIX disconnect cancellation passed")
+
+with tempfile.TemporaryDirectory() as temp:
+    path = Path(temp) / "feed.journal"
+    with server(path, auto="1"):
+        assert command("PAUSE") == "OK PAUSE"
+        symbols = command("STATUS").split("symbols=")[1].split(",")
+        assert len(set(symbols)) == len(symbols) == 1002
+        with login("BROKER") as feed:
+            for seq, symbol in enumerate(symbols, 2):
+                send(feed, seq, "V", f"262={symbol}|263=1|264=1|265=0|146=1|55={symbol}|")
+                assert read(feed, "W")["55"] == symbol
+            assert command("PLAY") == "OK PLAY"
+            updates = [read(feed, "W") for _ in symbols]
+            assert {m["55"] for m in updates} == set(symbols)
+            assert all(int(m["268"]) > 0 for m in updates)
+            command("PAUSE")
+        quote = command(symbols[-1] + " QUOTE")
+        with urllib.request.urlopen("http://127.0.0.1:19502/?symbol=" + symbols[-1]) as page:
+            assert page.read().count(b"<article>") == 1
+    with server(path, auto="1"):
+        assert command(symbols[-1] + " QUOTE") == quote
+print("All 1002 FIX subscriptions received automatic updates and replay passed")

@@ -1,6 +1,6 @@
 # Titan Brokerage
 
-SIMX is a local Rust exchange simulator. The default server continuously generates orders and trades for ALP and BET. All activity uses fictional instruments. No broker account, Docker, external database or message broker is required.
+SIMX is a local Rust exchange simulator. The default server continuously generates orders and trades for 1,002 listings, including ALP, BET and 1,000 randomly generated X-prefixed symbols. The names, starting prices and seeds are fixed for repeatable replay. All activity uses fictional instruments. No broker account, Docker, external database or message broker is required.
 
 ## Run
 
@@ -36,6 +36,10 @@ All three sockets bind only to 127.0.0.1. Use a trusted development host. By def
 | SIMX_TICK_MS | 1000 | 50 to 60000 ms between automatic batches |
 | SIMX_CONFIG | embedded listings.txt | Path to custom whitespace-separated listing definitions |
 | SIMX_JOURNAL | unset | Optional append-only file for restart recovery |
+
+Use the dashboard filter for a symbol or prefix, for example [XABPY](http://127.0.0.1:9002/?symbol=XABPY). The monitor shows 20 listings per page. Run `cargo run -q --offline -- send WATCH XABPY` for a continuous stream. Automatic trading processes all enabled listings at one timestamp per batch.
+
+**Existing journals** require the exact original listings. Set `SIMX_CONFIG=exchange-simulator/simulator/original.txt` to reopen or export an older default ALP/BET journal. For all 1,002 listings use a fresh journal path and leave SIMX_CONFIG unset. Full-feed FIX journaling can grow quickly.
 
 Copy [listings.txt](exchange-simulator/simulator/listings.txt) to configure symbol, tick in cents, lot, maximum order size, low, midpoint, high and seed. Use uppercase alphabetic symbols. Prices use positive cents and quantities use whole shares. The default symbol is ALP. Run `cargo run -- serve BET` to change it. Every configured book runs concurrently. Each automatic batch replaces synthetic quotes at three levels per side and sends a protected IOC against actual resting orders. Manual orders can trade with these quotes.
 
@@ -181,7 +185,7 @@ Use SOH delimiters, valid BodyLength and CheckSum, and increasing MsgSeqNum star
 
 Limit orders (40=2) support DAY, GTC, opening, IOC, FOK, GTD and closing (59=0,1,2,3,4,6,7 respectively). GTD uses extension 9004 for the absolute simulation deadline in milliseconds. Protected market orders (40=1) require IOC or FOK and protection price 44. DAY stop market and stop limit (40=3 or 4) require trigger 99 and protection or limit 44. Use a fresh ClOrdID for every change within a trading session.
 
-For market data request one symbol (146=1 and 55), depth 264 from 1 to 20 (0 selects 20), update type 265=0 full or 1 incremental and count 267 followed by entries 269=0 bid, 1 offer or 2 latest trade. Updates aggregate price levels and can skip intermediate ticks. Resubscribe after reconnect.
+A trading session supports up to 1,024 concurrent subscriptions. Send V with 263=1 once per symbol for an initial W snapshot and subsequent server-pushed W or X updates. For market data request one symbol (146=1 and 55), depth 264 from 1 to 20 (0 selects 20), update type 265=0 full or 1 incremental and count 267 followed by entries 269=0 bid, 1 offer or 2 latest trade. Updates aggregate price levels and can skip intermediate ticks. Resubscribe after reconnect.
 
 ### Scheduled trading and trade export
 

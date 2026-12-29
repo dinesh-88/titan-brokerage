@@ -248,7 +248,12 @@ impl Venue {
     // execution time, even if a broker or its drop-copy socket is offline.
     fn apply_record(&mut self, ms: u64, record: &str) -> Result<String> {
         let (sender, cmd) = crate::fix::unwrap_session(record)?;
-        let result = if let Some(inner) = cmd.strip_prefix("@FIX ") {
+        let result = if cmd == "@PULSE" {
+            for market in self.markets.values_mut().filter(|m| m.automatic()) {
+                market.apply(ms, &["TICK"], false)?;
+            }
+            String::new()
+        } else if let Some(inner) = cmd.strip_prefix("@FIX ") {
             let (cl, order) = inner.split_once(' ').ok_or("bad envelope")?;
             let result = self.change(ms, order)?;
             self.recovery.register(sender, cl, order)?;
@@ -344,16 +349,11 @@ impl Venue {
         if self.paused || self.failed {
             return;
         }
-        let active = self
-            .markets
-            .iter()
-            .filter(|(_, m)| m.automatic())
-            .map(|(s, _)| s.clone())
-            .collect::<Vec<_>>();
-        for symbol in active {
-            if let Err(e) = self.dispatch(&format!("{symbol} TICK")) {
-                eprintln!("{e}");
-                break;
+        // A single timestamp and journal transition for the whole simulated feed.
+        if self.markets.values().any(|m| m.automatic()) {
+            if let Err(e) = self.dispatch("@PULSE") {
+                self.failed = true;
+                eprintln!("automatic batch failed: {e}");
             }
         }
     }

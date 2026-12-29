@@ -7,7 +7,7 @@ use std::{
     thread,
     time::Duration,
 };
-fn page(v: &Venue) -> String {
+fn page(v: &Venue, query: &str) -> String {
     let mut html = String::from(include_str!("dashboard.html"));
     write!(html,"<header><div><b>SIMX</b> &nbsp; / &nbsp; TITAN EXCHANGE</div><span>SIMULATED &nbsp; · &nbsp; {} ms &nbsp; · &nbsp; {} FIX sessions</span></header>",v.time(),v.recovery.online.len()).unwrap();
     if v.failed {
@@ -15,7 +15,31 @@ fn page(v: &Venue) -> String {
     } else if v.paused {
         html.push_str("<h2>Clock paused</h2>")
     }
-    for (symbol, m) in &v.markets {
+    let param = |name: &str| query.split('&').find_map(|s| s.strip_prefix(name));
+    let prefix = param("symbol=").unwrap_or("").to_ascii_uppercase();
+    let prefix = if prefix.bytes().all(|c| c.is_ascii_uppercase()) && prefix.len() <= 12 {
+        prefix.as_str()
+    } else {
+        ""
+    };
+    let matches: Vec<_> = v
+        .markets
+        .iter()
+        .filter(|(s, _)| s.starts_with(prefix))
+        .collect();
+    let pages = matches.len().div_ceil(20).max(1);
+    let n = param("page=")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, pages);
+    write!(html, r#"<form style="margin-bottom:20px"><input name="symbol" placeholder="Symbol or prefix" maxlength="12" value="{prefix}"><button>Filter</button> <a href="/">All {}</a> · {} matches · Page {n} of {pages} "#,v.markets.len(),matches.len()).unwrap();
+    for (i, label) in [(n - 1, "Previous"), (n + 1, "Next")] {
+        if (1..=pages).contains(&i) {
+            write!(html, "<a href='?symbol={prefix}&amp;page={i}'>{label}</a> ").unwrap();
+        }
+    }
+    html.push_str("</form>");
+    for (symbol, m) in matches.into_iter().skip((n - 1) * 20).take(20) {
         write!(
             html,
             "<article><h2>{symbol} <small>{} · #{}</small></h2><p>{}</p><div class='grid'>",
@@ -93,15 +117,11 @@ fn respond(client: &mut TcpStream, state: &Arc<Mutex<Venue>>) -> io::Result<()> 
         .unwrap_or_default()
         .split_ascii_whitespace();
     let method = parts.next().unwrap_or_default();
-    let path = parts
-        .next()
-        .unwrap_or_default()
-        .split('?')
-        .next()
-        .unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let (status,html) = match (method,path) {
         ("GET"|"HEAD", "/" | "/index.html" | "/dashboard" | "/dashboard/" | "/dashboard/index.html") =>
-            ("200 OK",page(&state.lock().unwrap())),
+            ("200 OK",page(&state.lock().unwrap(),query)),
         ("GET"|"HEAD","/favicon.ico") => return client.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
         ("GET"|"HEAD",_) => ("404 Not Found",r#"<h1>Page not found</h1><a href="/">Open the SIMX dashboard</a>"#.to_string()),
         _ => return client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),
