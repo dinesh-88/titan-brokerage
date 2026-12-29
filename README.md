@@ -29,7 +29,8 @@ All three sockets bind only to 127.0.0.1. Use a trusted development host. By def
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | SIMX_PORT | 9000 | Line commands and streaming. Set in both terminals when overriding. |
-| SIMX_FIX_PORT | 9001 | Single FIX counterparty. Zero disables. |
+| SIMX_FIX_PORT | 9001 | FIX acceptor. Zero disables. |
+| SIMX_FIX_CONFIG | BROKER only | Path to FIX session definitions |
 | SIMX_WEB_PORT | 9002 | Read-only HTTP dashboard. Zero disables. |
 | SIMX_AUTO | 1 | Set to 0 for an empty, manually driven exchange. |
 | SIMX_TICK_MS | 1000 | 50 to 60000 ms between automatic batches |
@@ -128,7 +129,7 @@ For optional native authentication, create a private file under the ignored data
 SIMX_ACCESS_FILE=data/participants.key cargo run --offline
 ```
 
-Set SIMX_TOKEN in the client environment for the send command and Bash console. On a persistent TCP connection, send `AUTH token` first. An account can submit, amend and cancel its own orders and query public quotes. Controls, full histories and WATCH are restricted to operators. This local test mode uses plaintext loopback traffic, leaves the read-only market dashboard public on loopback and disables the separate FIX listener. Set SIMX_WEB_PORT=0 to disable the dashboard.
+Set SIMX_TOKEN in the client environment for the send command and Bash console. On a persistent TCP connection, send `AUTH token` first. An account can submit, amend and cancel its own orders and query public quotes. Controls, full histories and WATCH are restricted to operators. This local test mode uses plaintext loopback traffic, leaves the read-only market dashboard public on loopback and disables FIX unless SIMX_FIX_CONFIG supplies passwords for every session. Set SIMX_WEB_PORT=0 to disable the dashboard.
 
 On a persistent native socket, `COD ON` cancels orders and stops accepted on that socket after opt-in when the connection is detected closed, including an idle timeout. `COD OFF` clears the pending cleanup list. COD is off by default. The send CLI uses a new socket per invocation. A process crash does not run disconnect cleanup.
 
@@ -155,17 +156,42 @@ Journals grow with activity and have no compaction or replication. User order hi
 
 ### FIX 4.4 test profile
 
-Connect one initiator with SenderCompID BROKER and TargetCompID SIMX. Use SOH delimiters, valid BodyLength and CheckSum, and increasing MsgSeqNum starting at 1. Log on with 98=0 and 108 from 1 to 120 seconds. Optional 141=Y with sequence 1 resets transport sequences and resend history only. Heartbeat, test request, logout, gap fill and resend are supported. The last 4096 outbound messages are retained. The session uses simulated tenant 1 and account 1. Send other counterparties through native commands or automatic flow.
+By default use SenderCompID BROKER (tenant 1, account 1) and TargetCompID SIMX. To run two trading sessions ALPHA and BRAVO and their read-only ALPHA_COPY and BRAVO_COPY sessions, start the server with the sample file.
+
+```bash
+mkdir -p data
+SIMX_FIX_CONFIG=exchange-simulator/simulator/sessions.txt SIMX_JOURNAL=data/simx.journal cargo run --release --locked --offline
+```
+
+Check connections from another terminal with `cargo run -q --offline -- send SESSIONS`. Each sender has independent sequence numbers and only one active connection. A COPY session receives execution reports from its named trading session and can catch up after disconnect. Keep session names and account mappings stable across journal restarts.
+
+Each line is `NAME TRADE tenant account password` or `NAME COPY source password`. The sample uses a dash for unauthenticated loopback testing. For passwords use a private file such as data/sessions.key and send tag 554 on Logon. Use 16–256 printable ASCII characters without spaces or pipes. Traffic is plaintext.
+
+Use SOH delimiters, valid BodyLength and CheckSum, and increasing MsgSeqNum starting at 1. Log on with 98=0 and 108 from 1 to 120 seconds. Optional 141=Y with sequence 1 resets transport sequences and resend history only. The resend window is 4096 messages. Set SIMX extension 9005=Y on Logon to cancel remaining orders submitted on that connection when it ends, including Logout.
 
 | MsgType | Profile |
 | --- | --- |
-| D | 11 unique positive decimal below 2^62, 55 symbol, 54 side 1 or 2, 38 quantity, 40=2 and 44 limit, 59=0, 3 or 4. Protected market uses 40=1, 59=3 and mandatory 44 protection. |
-| G | New 11, current 41, 55, 54, 38 replacement total, 40=2, 44 and DAY |
+| D | New positive decimal 11 below 2^62, symbol 55, side 54 (1 or 2), quantity 38, type 40, price 44 and duration 59 |
+| G | New 11, current 41, symbol, side, replacement total and replacement terms |
 | F | New 11, current 41, 55 and 54 |
 | H | Most recent 11 and 55 for an order status report |
 | 8, 9, j | Execution reports, cancel rejects and business rejects |
+| V | Market data request with ID 262, 263=0 snapshot, 1 subscribe or 2 unsubscribe |
+| W, X, Y | Snapshot, incremental update and request rejection |
 
-Use a new ClOrdID for each change. A successful cancel becomes the current ID. FIX order IDs use the range starting at 2^62. Trade IDs are scoped to a listing. Market data uses the native feed. This subset has no FIX market data, FIX stop entry, multi-session routing or dedicated drop-copy connection.
+Limit orders (40=2) support DAY, GTC, opening, IOC, FOK, GTD and closing (59=0,1,2,3,4,6,7 respectively). GTD uses extension 9004 for the absolute simulation deadline in milliseconds. Protected market orders (40=1) require IOC or FOK and protection price 44. DAY stop market and stop limit (40=3 or 4) require trigger 99 and protection or limit 44. Use a fresh ClOrdID for every change within a trading session.
+
+For market data request one symbol (146=1 and 55), depth 264 from 1 to 20 (0 selects 20), update type 265=0 full or 1 incremental and count 267 followed by entries 269=0 bid, 1 offer or 2 latest trade. Updates aggregate price levels and can skip intermediate ticks. Resubscribe after reconnect.
+
+### Scheduled trading and trade export
+
+Use `AT 60000 ALP CLOSE` and `AT 90000 ALP OPEN` on a fresh simulation to close and reopen at absolute simulation times in milliseconds. Inspect pending actions with SCHEDULE, remove one with UNSCHEDULE followed by its ID, and check results with SCHEDULELOG. Actions are one-shot and run as simulation time advances.
+
+Stop the writer before exporting a journal or use a consistent copy. Use the same listing configuration as the server. CSV includes simulated fills against automatic liquidity.
+
+```bash
+cargo run -q --offline -- export data/simx.journal > trades.csv
+```
 
 ## One-shot demo and replay
 

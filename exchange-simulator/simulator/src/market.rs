@@ -60,8 +60,10 @@ pub struct Market {
     stats: Stats,
     bars: VecDeque<(u64, Stats)>,
     pub trades: VecDeque<String>,
+    pub export: Option<Vec<String>>,
     pub seq: u64,
     pub feed: VecDeque<(u64, String)>,
+    pub fix_events: Vec<(u64, String)>,
     pub history: BTreeMap<u64, Vec<String>>,
 }
 impl Market {
@@ -104,8 +106,10 @@ impl Market {
             stats: Stats::default(),
             bars: VecDeque::new(),
             trades: VecDeque::new(),
+            export: None,
             seq: 0,
             feed: VecDeque::new(),
+            fix_events: vec![],
             history: BTreeMap::new(),
         })
     }
@@ -220,6 +224,9 @@ impl Market {
                     }
                 }
                 self.bars.back_mut().unwrap().1.trade(p, n);
+                if let Some(rows) = &mut self.export {
+                    rows.push(event.clone())
+                }
                 self.trades.push_back(event.clone());
                 if self.trades.len() > 100 {
                     self.trades.pop_front();
@@ -235,6 +242,9 @@ impl Market {
                     self.controls.fill(id)
                 }
                 if id < BOT {
+                    if id >= 1 << 62 {
+                        self.fix_events.push((id, event.clone()));
+                    }
                     self.history.entry(id).or_default().push(event.clone())
                 }
             }
@@ -387,9 +397,7 @@ impl Market {
                     return Err("market unavailable");
                 }
                 let id = number(id)?;
-                if number(t)? == 0
-                    || id >= 1 << 62
-                    || (*op == "STOP" && self.history.contains_key(&id))
+                if number(t)? == 0 || id >= BOT || (*op == "STOP" && self.history.contains_key(&id))
                 {
                     return Err("reserved or duplicate identity");
                 }

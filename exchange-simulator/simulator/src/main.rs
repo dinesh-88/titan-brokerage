@@ -3,6 +3,7 @@ mod dashboard;
 mod fix;
 mod market;
 mod server;
+mod timetable;
 mod venue;
 use std::io::{self, BufRead};
 use titan_domain::*;
@@ -130,6 +131,14 @@ fn main() -> Result<(), String> {
     match args.next().as_deref() {
         None | Some("serve") => server::serve(args.next().as_deref()).map_err(|e| e.to_string()),
         Some("send") => server::send(args.collect::<Vec<_>>().join(" ")).map_err(|e| e.to_string()),
+        Some("export")=>{
+            let path=args.next().ok_or("expected journal path")?;
+            let config=match std::env::var_os("SIMX_CONFIG"){
+                Some(p)=>std::fs::read_to_string(p).map_err(|e|e.to_string())?,
+                None=>venue::CONFIG.into(),
+            };
+            venue::Venue::export(&config,&path).map_err(String::from)
+        }
         Some("scenario") => scenario(io::stdin().lock()),
         Some("demo") => run(&include_bytes!("../demo.txt")[..], Listing::Alp),
         Some("ALP") => run(io::stdin().lock(), Listing::Alp),
@@ -139,7 +148,7 @@ fn main() -> Result<(), String> {
             Ok(())
         }
         _ => Err(
-            "usage: titan-simulator [serve [ALP|BET]|send COMMAND|demo|scenario|ALP|BET|bench]"
+            "usage: titan-simulator [serve [ALP|BET]|send COMMAND|demo|export JOURNAL|scenario|ALP|BET|bench]"
                 .into(),
         ),
     }

@@ -7,9 +7,9 @@ use std::{
     thread,
     time::Duration,
 };
-fn page(v: &Venue, connections: usize) -> String {
+fn page(v: &Venue) -> String {
     let mut html = String::from(include_str!("dashboard.html"));
-    write!(html,"<header><div><b>SIMX</b> &nbsp; / &nbsp; TITAN EXCHANGE</div><span>SIMULATED &nbsp; · &nbsp; {} ms &nbsp; · &nbsp; {} TCP clients</span></header>",v.time(),connections).unwrap();
+    write!(html,"<header><div><b>SIMX</b> &nbsp; / &nbsp; TITAN EXCHANGE</div><span>SIMULATED &nbsp; · &nbsp; {} ms &nbsp; · &nbsp; {} FIX sessions</span></header>",v.time(),v.recovery.online.len()).unwrap();
     if v.failed {
         html.push_str("<h2>Journal failure · trading disabled</h2>")
     } else if v.paused {
@@ -101,7 +101,7 @@ fn respond(client: &mut TcpStream, state: &Arc<Mutex<Venue>>) -> io::Result<()> 
         .unwrap_or_default();
     let (status,html) = match (method,path) {
         ("GET"|"HEAD", "/" | "/index.html" | "/dashboard" | "/dashboard/" | "/dashboard/index.html") =>
-            ("200 OK",page(&state.lock().unwrap(),Arc::strong_count(state).saturating_sub(4))),
+            ("200 OK",page(&state.lock().unwrap())),
         ("GET"|"HEAD","/favicon.ico") => return client.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
         ("GET"|"HEAD",_) => ("404 Not Found",r#"<h1>Page not found</h1><a href="/">Open the SIMX dashboard</a>"#.to_string()),
         _ => return client.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"),

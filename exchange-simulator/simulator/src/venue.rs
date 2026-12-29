@@ -10,6 +10,7 @@ use std::{
 };
 pub const CONFIG: &str = include_str!("../listings.txt");
 pub struct Venue {
+    pub schedule: crate::timetable::Schedule,
     pub recovery: crate::fix::Recovery,
     pub markets: BTreeMap<String, Market>,
     pub default: String,
@@ -27,6 +28,51 @@ fn checksum(text: &str) -> u64 {
 }
 impl Venue {
     pub fn load(config: &str, default: &str, auto: bool, path: Option<&str>) -> Result<Self> {
+        Self::open(config, default, auto, path, false)
+    }
+    pub fn export(config: &str, path: &str) -> Result<()> {
+        let file = File::open(path).map_err(|_| "cannot read journal")?;
+        let mut header = String::new();
+        BufReader::new(file)
+            .read_line(&mut header)
+            .map_err(|_| "journal header")?;
+        let fields = header.split_whitespace().collect::<Vec<_>>();
+        let ["SIMX1", _, default, flag] = fields.as_slice() else {
+            return Err("invalid journal header");
+        };
+        let venue = Self::open(
+            config,
+            default,
+            flag.parse().map_err(|_| "invalid journal mode")?,
+            Some(path),
+            true,
+        )?;
+        let mut csv = std::io::BufWriter::new(std::io::stdout().lock());
+        writeln!(
+            csv,
+            "symbol,match_id,virtual_ms,event_sequence,order_a,order_b,shares,price"
+        )
+        .map_err(|_| "CSV write")?;
+        for (symbol, market) in venue.markets {
+            for event in market.export.unwrap_or_default() {
+                let f = event.split_whitespace().collect::<Vec<_>>();
+                writeln!(
+                    csv,
+                    "{symbol},{},{},{},{},{},{},{}",
+                    f[3], f[1], f[0], f[4], f[5], f[6], f[7]
+                )
+                .map_err(|_| "CSV write")?;
+            }
+        }
+        csv.flush().map_err(|_| "CSV flush")
+    }
+    fn open(
+        config: &str,
+        default: &str,
+        auto: bool,
+        path: Option<&str>,
+        read_only: bool,
+    ) -> Result<Self> {
         let mut markets = BTreeMap::new();
         for line in config.lines() {
             let parts = line.split_whitespace().collect::<Vec<_>>();
@@ -38,7 +84,8 @@ impl Venue {
             }
             if matches!(
                 *symbol,
-                "VENUE"
+                "AT" | "UNSCHEDULE"
+                    | "VENUE"
                     | "AMENDSTOP"
                     | "LIMITS"
                     | "STP"
@@ -72,6 +119,7 @@ impl Venue {
         }
         let mut v = Self {
             recovery: Default::default(),
+            schedule: Default::default(),
             markets,
             default: default.into(),
             start: Instant::now(),
@@ -81,11 +129,16 @@ impl Venue {
             journal: None,
             failed: false,
         };
+        if read_only {
+            for m in v.markets.values_mut() {
+                m.export = Some(Vec::new())
+            }
+        }
         if let Some(path) = path {
             let mut file = OpenOptions::new()
-                .create(true)
+                .create(!read_only)
                 .read(true)
-                .append(true)
+                .append(!read_only)
                 .open(path)
                 .map_err(|_| "cannot open journal")?;
             let header = format!("SIMX1 {} {default} {auto}", checksum(config));
@@ -114,18 +167,7 @@ impl Venue {
                         return Err("journal time reversal");
                     }
                     v.base = ms;
-                    if cmd.starts_with('@') {
-                        v.recovery.restore(cmd)?;
-                    }
-                    if let Some(inner) = cmd
-                        .strip_prefix("@FIX ")
-                        .and_then(|s| s.split_once(' '))
-                        .map(|(_, inner)| inner)
-                    {
-                        v.change(ms, inner)?;
-                    } else if !cmd.starts_with('@') {
-                        v.change(ms, cmd)?;
-                    }
+                    v.apply_record(ms, cmd)?;
                 }
             }
             v.journal = Some(file);
@@ -152,14 +194,12 @@ impl Venue {
         }
         (&self.default, line)
     }
-    fn change(&mut self, ms: u64, line: &str) -> Result<String> {
+    pub(crate) fn change(&mut self, ms: u64, line: &str) -> Result<String> {
         let parts = line.split_whitespace().collect::<Vec<_>>();
         match parts.as_slice() {
-            ["SWEEP"] => {
-                for m in self.markets.values_mut() {
-                    m.expire(ms)
-                }
-            }
+            ["AT", at, symbol, args @ ..] => return self.schedule_action(ms, at, symbol, args),
+            ["UNSCHEDULE", id] => self.schedule.remove(number(id)?)?,
+            ["SWEEP"] => self.advance(ms),
             ["VENUE", op @ ("KILL" | "ENABLE" | "MASSCANCEL"), who] => {
                 if *who != "ALL" && number(who)? == 0 {
                     return Err("reserved tenant");
@@ -185,9 +225,7 @@ impl Venue {
                     return Err("step exceeds one day");
                 }
                 self.base = ms.checked_add(delta).ok_or("time overflow")?;
-                for m in self.markets.values_mut() {
-                    m.expire(self.base)
-                }
+                self.advance(self.base);
             }
             ["DELAY", n] => {
                 let delay = number(n)?;
@@ -206,9 +244,31 @@ impl Venue {
         }
         Ok(line.into())
     }
+    // One transition path for live traffic and replay. Generate reports at
+    // execution time, even if a broker or its drop-copy socket is offline.
+    fn apply_record(&mut self, ms: u64, record: &str) -> Result<String> {
+        let (sender, cmd) = crate::fix::unwrap_session(record)?;
+        let result = if let Some(inner) = cmd.strip_prefix("@FIX ") {
+            let (cl, order) = inner.split_once(' ').ok_or("bad envelope")?;
+            let result = self.change(ms, order)?;
+            self.recovery.register(sender, cl, order)?;
+            result
+        } else if cmd.starts_with('@') {
+            self.recovery.restore(sender, cmd)?;
+            return Ok(String::new());
+        } else {
+            self.change(ms, cmd)?
+        };
+        for market in self.markets.values_mut() {
+            for (id, event) in market.fix_events.drain(..) {
+                self.recovery.record(id, &event);
+            }
+        }
+        Ok(result)
+    }
     pub fn sweep(&mut self, ms: u64) -> Result<()> {
-        if self.markets.values().any(|m| m.due(ms)) {
-            self.change(ms, "SWEEP")?;
+        if self.schedule.due(ms) || self.markets.values().any(|m| m.due(ms)) {
+            self.apply_record(ms, "SWEEP")?;
             self.persist(ms, "SWEEP")?;
         }
         Ok(())
@@ -221,6 +281,9 @@ impl Venue {
         self.sweep(ms)?;
         match line {
             "PING" => return Ok("PONG".into()),
+            "SCHEDULE" => return Ok(self.schedule.list()),
+            "SCHEDULELOG" => return Ok(self.schedule.history()),
+            "SESSIONS" => return Ok(self.recovery.sessions()),
             "STATUS" => {
                 return Ok(format!(
                     "ms={ms} paused={} delay={} symbols={}",
@@ -235,12 +298,7 @@ impl Venue {
         if let Some(s) = self.markets[symbol].query(&req.split_whitespace().collect::<Vec<_>>()) {
             return Ok(s);
         }
-        let actual = if let Some(inner) = line.strip_prefix("@FIX ") {
-            inner.split_once(' ').ok_or("bad envelope")?.1
-        } else {
-            line
-        };
-        let response = self.change(ms, actual)?;
+        let response = self.apply_record(ms, line)?;
         self.persist(ms, line)?;
         Ok(response)
     }
@@ -267,11 +325,13 @@ impl Venue {
         }
         let (_, req) = self.split(&line);
         let args = req.split_whitespace().collect::<Vec<_>>();
-        if matches!(args.first(), Some(&"NEW" | &"CANCEL" | &"REPLACE"))
-            && args
-                .get(3)
-                .and_then(|id| id.parse::<u64>().ok())
-                .is_some_and(|id| id >= 1 << 62)
+        if matches!(
+            args.first(),
+            Some(&"NEW" | &"CANCEL" | &"REPLACE" | &"STOP" | &"AMENDSTOP")
+        ) && args
+            .get(3)
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_some_and(|id| id >= 1 << 62)
         {
             return "ERR reserved order id".into();
         }

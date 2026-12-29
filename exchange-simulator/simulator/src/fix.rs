@@ -1,4 +1,4 @@
-//! Single-counterparty FIX 4.4 simulator profile. State lives across TCP reconnects.
+//! Exchange-side FIX 4.4 simulator. Independent sequence spaces share one venue.
 use crate::venue::Venue;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -57,9 +57,9 @@ fn utc() -> String {
 fn check(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b))
 }
-fn frame(seq: u64, msg: &str, orig: Option<&str>) -> String {
+fn frame(target: &str, seq: u64, msg: &str, orig: Option<&str>) -> String {
     let (kind, fields) = msg.split_once('|').unwrap_or((msg, ""));
-    let mut body = format!("35={kind}|49=SIMX|56=BROKER|34={seq}|");
+    let mut body = format!("35={kind}|49=SIMX|56={target}|34={seq}|");
     if orig.is_some() {
         body.push_str("43=Y|")
     }
@@ -111,6 +111,17 @@ fn parse(buf: &mut Vec<u8>) -> io::Result<Option<Fields>> {
         .split_terminator('\x01')
     {
         let (k, v) = pair.split_once('=').ok_or_else(invalid)?;
+        if k == "269" && get(&f, 35) == "V" {
+            if v.len() != 1 || !matches!(v, "0" | "1" | "2") {
+                return Err(invalid());
+            }
+            let types = f.entry(269).or_default();
+            if types.contains(v) {
+                return Err(invalid());
+            }
+            types.push_str(v);
+            continue;
+        }
         if v.is_empty()
             || !v.bytes().all(|b| b.is_ascii_graphic() && b != b'|')
             || f.insert(k.parse().map_err(|_| invalid())?, v.into())
@@ -120,7 +131,7 @@ fn parse(buf: &mut Vec<u8>) -> io::Result<Option<Fields>> {
         }
     }
     buf.drain(..stop + 7);
-    if get(&f, 49) != "BROKER" || get(&f, 56) != "SIMX" {
+    if get(&f, 49).is_empty() || get(&f, 56) != "SIMX" {
         return Err(invalid());
     }
     Ok(Some(f))
@@ -136,7 +147,8 @@ struct Ticket {
     total: u64,
     cum: u64,
     value: u128,
-    cursor: usize,
+    participant: String,
+    stop: bool,
     status: char,
     prior: String,
 }
@@ -150,97 +162,166 @@ impl Ticket {
         let avg = self.value.checked_div(self.cum.into()).unwrap_or_default();
         format!("8|37={}|11={}|17={}-{}|150={kind}|39={}|55={}|54={}|38={}|151={left}|14={}|6={}.{:02}|60={}{}",self.id,self.client,self.symbol,event,self.status,self.symbol,self.side,self.total,self.cum,avg/100,avg%100,utc(),extra)
     }
-    fn collect(&mut self, venue: &Venue) -> Vec<String> {
-        let mut replies = vec![];
-        let Some(events) = venue.markets[&self.symbol].history.get(&self.id) else {
-            return replies;
+    fn execution(&mut self, e: &str) -> Option<String> {
+        let f = e.split_whitespace().collect::<Vec<_>>();
+        let mut extra = String::new();
+        let kind = match f[2] {
+            "ACCEPT" if self.stop => {
+                self.stop = false;
+                return None;
+            }
+            "STOP" => {
+                extra = format!("|99={}|44={}", f[4], f[5]);
+                '0'
+            }
+            "AMENDSTOP" => {
+                extra = format!("|41={}|99={}|44={}", self.prior, f[4], f[5]);
+                '5'
+            }
+            "ACCEPT" => '0',
+            "TRADE" => {
+                let n = f[6].parse::<u64>().unwrap();
+                self.cum += n;
+                self.value += u128::from(n)
+                    * u128::from(f[7].parse::<titan_domain::Price>().unwrap().cents());
+                self.status = if self.cum == self.total { '2' } else { '1' };
+                extra = format!("|32={n}|31={}|880={}", f[7], f[3]);
+                'F'
+            }
+            "REDUCE" => {
+                self.total -= f[4].parse::<u64>().unwrap();
+                extra = "|58=Self trade prevention".into();
+                '5'
+            }
+            "REPLACE" => {
+                self.total = f[4].parse().unwrap();
+                extra = format!("|41={}|44={}", self.prior, f[5]);
+                '5'
+            }
+            "CANCEL" => {
+                self.status = '4';
+                if f[5] == "USER" && !self.prior.is_empty() {
+                    extra = format!("|41={}", self.prior)
+                }
+                '4'
+            }
+            "EXPIRE" => {
+                self.status = 'C';
+                'C'
+            }
+            _ => return None,
         };
-        for e in &events[self.cursor..] {
-            let f = e.split_whitespace().collect::<Vec<_>>();
-            self.cursor += 1;
-            let mut extra = String::new();
-            let kind = match f[2] {
-                "ACCEPT" => '0',
-                "TRADE" => {
-                    let n = f[6].parse::<u64>().unwrap();
-                    self.cum += n;
-                    self.value += u128::from(n)
-                        * u128::from(f[7].parse::<titan_domain::Price>().unwrap().cents());
-                    self.status = if self.cum == self.total { '2' } else { '1' };
-                    extra = format!("|32={n}|31={}|880={}", f[7], f[3]);
-                    'F'
-                }
-                "REDUCE" => {
-                    self.total -= f[4].parse::<u64>().unwrap();
-                    extra = "|58=Self trade prevention".into();
-                    '5'
-                }
-                "REPLACE" => {
-                    self.total = f[4].parse().unwrap();
-                    extra = format!("|41={}|44={}", self.prior, f[5]);
-                    '5'
-                }
-                "CANCEL" => {
-                    self.status = '4';
-                    if f[5] == "USER" {
-                        extra = format!("|41={}", self.prior)
-                    }
-                    '4'
-                }
-                "EXPIRE" => {
-                    self.status = 'C';
-                    'C'
-                }
-                _ => continue,
-            };
-            replies.push(self.report(kind, &format!("{}-{}", self.id, f[0]), &extra))
-        }
-        replies
+        Some(self.report(kind, &format!("{}-{}", self.id, f[0]), &extra))
     }
 }
+mod prices;
+mod sessions;
+use sessions::Profile;
 #[derive(Default)]
 struct Link {
+    profile: Profile,
     store: Option<Shared>,
     rx: u64,
     tx: u64,
-    tickets: BTreeMap<u64, Ticket>,
-    used: HashSet<u64>,
+    delivered: usize,
+    cancel_on_exit: bool,
+    cleanup: Vec<String>,
+    subscriptions: BTreeMap<String, prices::Subscription>,
     sent: VecDeque<(u64, String, String)>,
 }
 #[derive(Default)]
-pub struct Recovery(Link);
+pub struct Recovery {
+    links: BTreeMap<String, Link>,
+    tickets: BTreeMap<u64, Ticket>,
+    used: HashSet<(String, u64)>,
+    reports: BTreeMap<String, Vec<String>>,
+    bindings: BTreeMap<String, String>,
+    pub online: HashSet<String>,
+    next: u64,
+}
+pub fn unwrap_session(line: &str) -> Result<(&str, &str), &'static str> {
+    if let Some(tail) = line.strip_prefix("@SESSION ") {
+        tail.split_once(' ').ok_or("invalid session record")
+    } else {
+        Ok(("BROKER", line))
+    }
+}
+fn report_index(msg: &str) -> Option<usize> {
+    msg.split('|')
+        .find_map(|f| f.strip_prefix("9003=")?.parse().ok())
+}
 impl Recovery {
-    pub fn restore(&mut self, record: &str) -> Result<(), &'static str> {
-        let link = &mut self.0;
+    pub fn sessions(&self) -> String {
+        self.bindings
+            .iter()
+            .map(|(name, role)| {
+                format!(
+                    "{name} {role} {}",
+                    if self.online.contains(name) {
+                        "ONLINE"
+                    } else {
+                        "OFFLINE"
+                    }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+    pub fn register(&mut self, sender: &str, cl: &str, order: &str) -> Result<(), &'static str> {
+        let fields = order.split_whitespace().collect::<Vec<_>>();
+        let [symbol, action, tenant, account, key, rest @ ..] = fields.as_slice() else {
+            return Err("bad journal order");
+        };
+        let key = crate::number(key)?;
+        self.used.insert((sender.into(), crate::number(cl)?));
+        self.bindings
+            .entry(sender.into())
+            .or_insert_with(|| format!("TRADE {tenant} {account}"));
+        if matches!(*action, "NEW" | "STOP") {
+            let [side, n, ..] = rest else {
+                return Err("bad journal order");
+            };
+            self.next = self.next.max(key);
+            self.tickets.insert(
+                key,
+                Ticket {
+                    symbol: symbol.to_string(),
+                    id: key,
+                    client: cl.to_owned(),
+                    side: if *side == "BUY" { "1" } else { "2" }.into(),
+                    total: crate::number(n)?,
+                    cum: 0,
+                    value: 0,
+                    participant: sender.into(),
+                    stop: *action == "STOP",
+                    status: '0',
+                    prior: String::new(),
+                },
+            );
+        } else {
+            let t = self.tickets.get_mut(&key).ok_or("missing FIX order")?;
+            if *action == "AMENDSTOP" {
+                t.total = crate::number(rest[1])?;
+            }
+            t.prior = std::mem::replace(&mut t.client, cl.into());
+        }
+        Ok(())
+    }
+    pub fn record(&mut self, id: u64, event: &str) {
+        if let Some(ticket) = self.tickets.get_mut(&id) {
+            if let Some(msg) = ticket.execution(event) {
+                let reports = self.reports.entry(ticket.participant.clone()).or_default();
+                reports.push(format!("{msg}|9003={}", reports.len() + 1));
+            }
+        }
+    }
+    pub fn restore(&mut self, sender: &str, record: &str) -> Result<(), &'static str> {
+        let link = self.links.entry(sender.into()).or_default();
         let parts = record.split_whitespace().collect::<Vec<_>>();
         let parse = crate::number;
         match parts.as_slice() {
-            ["@FIX", cl, symbol, action, _, _, key, rest @ ..] => {
-                let key = parse(key)?;
-                link.used.insert(parse(cl)?);
-                if *action == "NEW" {
-                    let [side, n, _, _] = rest else {
-                        return Err("bad journal order");
-                    };
-                    link.tickets.insert(
-                        key,
-                        Ticket {
-                            symbol: symbol.to_string(),
-                            id: key,
-                            client: cl.to_string(),
-                            side: if *side == "BUY" { "1" } else { "2" }.into(),
-                            total: parse(n)?,
-                            cum: 0,
-                            value: 0,
-                            cursor: 0,
-                            status: '0',
-                            prior: String::new(),
-                        },
-                    );
-                } else {
-                    let t = link.tickets.get_mut(&key).ok_or("missing FIX order")?;
-                    t.prior = std::mem::replace(&mut t.client, cl.to_string());
-                }
+            ["@BIND", ..] => {
+                self.bindings.insert(sender.into(), record[6..].to_string());
             }
             ["@RX", n] => link.rx = parse(n)?,
             ["@RESET"] => {
@@ -251,6 +332,14 @@ impl Recovery {
             ["@SENT", n, ts, ..] => {
                 link.tx = parse(n)?;
                 let msg = record.splitn(4, ' ').nth(3).ok_or("bad outbound frame")?;
+                if let Some(cursor) = report_index(msg) {
+                    link.delivered = cursor
+                } else if msg.starts_with("8|")
+                    && !msg.contains("|150=I|")
+                    && !msg.contains("|150=8|")
+                {
+                    link.delivered += 1
+                }
                 link.sent
                     .push_back((link.tx, msg.to_string(), ts.to_string()));
                 if link.sent.len() > 4096 {
@@ -267,20 +356,25 @@ impl Link {
         if let Some(v) = &self.store {
             let mut state = v.lock().unwrap();
             let ms = state.time();
-            state.persist(ms, record).map_err(io::Error::other)?;
+            state
+                .persist(ms, &format!("@SESSION {} {record}", self.profile.name))
+                .map_err(io::Error::other)?;
         }
         Ok(())
     }
 
     fn push(&mut self, s: &mut TcpStream, msg: String) -> io::Result<()> {
         self.tx += 1;
-        let wire = frame(self.tx, &msg, None);
+        let wire = frame(&self.profile.name, self.tx, &msg, None);
         let ts = wire
             .split('\x01')
             .find_map(|x| x.strip_prefix("52="))
             .unwrap()
             .to_string();
         self.save(&format!("@SENT {} {} {}", self.tx, ts, msg))?;
+        if let Some(index) = report_index(&msg) {
+            self.delivered = index;
+        }
         self.sent.push_back((self.tx, msg, ts));
         if self.sent.len() > 4096 {
             self.sent.pop_front();
@@ -288,13 +382,26 @@ impl Link {
         s.write_all(wire.as_bytes())
     }
     fn poll(&mut self, v: &Venue) -> Vec<String> {
-        self.tickets
-            .values_mut()
-            .filter(|t| !matches!(t.status, '2' | '4' | 'C'))
-            .flat_map(|t| t.collect(v))
-            .collect()
+        let mut out = vec![];
+        if let Some(reports) = v.recovery.reports.get(&self.profile.source) {
+            out.extend(reports.iter().skip(self.delivered).take(256).cloned());
+        }
+        for (request, sub) in &mut self.subscriptions {
+            if let Some(msg) = sub.update(request, v) {
+                out.push(msg)
+            }
+        }
+        out
     }
     fn order(&mut self, f: &Fields, v: &mut Venue) -> Result<Vec<String>, &'static str> {
+        if self.profile.source != self.profile.name {
+            return Err("read-only drop copy");
+        }
+        if get(f, 35) == "V" {
+            return self.market_data(f, v);
+        }
+        let participant = &self.profile.name;
+        let owner = &self.profile.owner;
         let kind = get(f, 35);
         let symbol = get(f, 55);
         let cl = get(f, 11);
@@ -306,14 +413,15 @@ impl Link {
             return Err("invalid ClOrdID");
         }
         if kind == "H" {
-            let t = self
+            let t = v
+                .recovery
                 .tickets
                 .values()
-                .find(|t| t.client == cl && t.symbol == symbol)
+                .find(|t| &t.participant == participant && t.client == cl && t.symbol == symbol)
                 .ok_or("unknown order")?;
             return Ok(vec![t.report('I', &format!("STATUS-{}", self.rx), "")]);
         }
-        if !self.used.insert(id) {
+        if v.recovery.used.contains(&(participant.clone(), id)) {
             return Err("duplicate ClOrdID");
         }
         let side = match get(f, 54) {
@@ -325,58 +433,90 @@ impl Link {
         let p = get(f, 44);
         let old = get(f, 41);
         let key = if kind == "D" {
-            id + (1 << 62)
+            let mut key = id + (1 << 62);
+            if v.recovery.tickets.contains_key(&key) {
+                key = v.recovery.next + 1;
+                if key >= 1 << 63 {
+                    key = 1 << 62;
+                    while v.recovery.tickets.contains_key(&key) {
+                        key += 1;
+                    }
+                }
+            }
+            key
         } else {
-            self.tickets
+            v.recovery
+                .tickets
                 .values()
-                .find(|t| t.client == old && t.symbol == symbol && t.side == get(f, 54))
+                .find(|t| {
+                    &t.participant == participant
+                        && t.client == old
+                        && t.symbol == symbol
+                        && t.side == get(f, 54)
+                })
                 .ok_or("unknown original")?
                 .id
         };
+        let typ = get(f, 40);
+        let tif = get(f, 59);
         let cmd = match kind {
-            "D" => {
-                let tif = match (get(f, 40), get(f, 59)) {
-                    ("2", "" | "0") => "DAY",
-                    ("2", "3") => "IOC",
-                    ("2", "4") => "FOK",
-                    ("1", "3") => "MARKET",
+            "F" => format!("CANCEL {owner} {key}"),
+            "D" | "G" if matches!(typ, "3" | "4") && matches!(tif, "" | "0") => {
+                let action = if kind == "D" { "STOP" } else { "AMENDSTOP" };
+                let mode = if typ == "3" { "MARKET" } else { "LIMIT" };
+                let trigger = get(f, 99);
+                if trigger.is_empty() || p.is_empty() || n.is_empty() {
+                    return Err("stop requires quantity, trigger and protection");
+                }
+                format!("{action} {owner} {key} {side} {n} {trigger} {p} {mode}")
+            }
+            "D" | "G" => {
+                if n.is_empty() || p.is_empty() {
+                    return Err("missing quantity or price");
+                }
+                let policy = match (typ, tif) {
+                    ("2", "" | "0") => "DAY".to_string(),
+                    ("2", "1") => "GTC".into(),
+                    ("2", "2") => "OPG".into(),
+                    ("2", "3") => "IOC".into(),
+                    ("2", "4") => "FOK".into(),
+                    ("2", "6") => format!("GTD {}", crate::number(get(f, 9004))?),
+                    ("2", "7") => "CLS".into(),
+                    ("1", "3" | "4") if kind == "D" => {
+                        if tif == "3" {
+                            "MARKET IOC".into()
+                        } else {
+                            "MARKET FOK".into()
+                        }
+                    }
                     _ => return Err("unsupported order type or TIF"),
                 };
-                format!("NEW 1 1 {key} {side} {n} {p} {tif}")
-            }
-            "F" => format!("CANCEL 1 1 {key}"),
-            "G" if get(f, 40) == "2" && matches!(get(f, 59), "" | "0") => {
-                format!("REPLACE 1 1 {key} {n} {p}")
+                if kind == "D" {
+                    format!("NEW {owner} {key} {side} {n} {p} {policy}")
+                } else {
+                    format!("REPLACE {owner} {key} {n} {p} {policy}")
+                }
             }
             _ => return Err("unsupported request"),
         };
-        v.dispatch(&format!("@FIX {cl} {symbol} {cmd}"))?;
-        let t = self.tickets.entry(key).or_insert_with(|| Ticket {
-            symbol: symbol.into(),
-            id: key,
-            client: cl.into(),
-            side: get(f, 54).into(),
-            total: n.parse().unwrap(),
-            cum: 0,
-            value: 0,
-            cursor: 0,
-            status: '0',
-            prior: String::new(),
-        });
-        t.prior = old.into();
-        t.client = cl.into();
-        Ok(t.collect(v))
+        v.dispatch(&format!("@SESSION {participant} @FIX {cl} {symbol} {cmd}"))?;
+        if kind == "D" && self.cancel_on_exit {
+            self.cleanup.push(format!("{symbol} CANCEL {owner} {key}"));
+        }
+        Ok(vec![])
     }
 }
-fn reject(f: &Fields, reason: &str, link: &Link) -> String {
+fn reject(f: &Fields, reason: &str, link: &Link, v: &Venue) -> String {
     let cl = get(f, 11);
     match get(f, 35) {
+        "V" => format!("Y|262={}|281=0|58={reason}", get(f, 262)),
         "F" | "G" => format!(
             "9|37=NONE|11={cl}|41={}|39={}|434={}|102=99|58={reason}",
             get(f, 41),
-            link.tickets
+            v.recovery
+                .tickets
                 .values()
-                .find(|t| t.client == get(f, 41))
+                .find(|t| t.participant == link.profile.name && t.client == get(f, 41))
                 .map(|t| t.status)
                 .unwrap_or('8'),
             if get(f, 35) == "F" { 1 } else { 2 }
@@ -390,10 +530,16 @@ fn reject(f: &Fields, reason: &str, link: &Link) -> String {
         _ => format!("j|45={}|372={}|380=0|58={reason}", link.rx, get(f, 35)),
     }
 }
-fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<()> {
+fn connection(
+    s: &mut TcpStream,
+    venue: &Shared,
+    link: &mut Link,
+    mut data: Vec<u8>,
+) -> io::Result<()> {
     s.set_read_timeout(Some(Duration::from_millis(40)))?;
     s.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let mut data = Vec::new();
+    let mut first = true;
+    link.subscriptions.clear();
     let mut input = [0; 4096];
     let mut on = false;
     let mut last = Instant::now();
@@ -401,23 +547,35 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
     let mut interval = Duration::from_secs(10);
     let mut tested = false;
     loop {
-        match s.read(&mut input) {
-            Ok(0) => return Ok(()),
-            Ok(n) => data.extend_from_slice(&input[..n]),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(e),
+        if first {
+            first = false
+        } else {
+            match s.read(&mut input) {
+                Ok(0) => return Ok(()),
+                Ok(n) => data.extend_from_slice(&input[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => return Err(e),
+            }
         }
         while let Some(f) = parse(&mut data)? {
+            if get(&f, 49) != link.profile.name {
+                return Err(invalid());
+            }
             let k = get(&f, 35);
             let seq = get(&f, 34).parse::<u64>().map_err(|_| invalid())?;
             if !on {
                 if k != "A" || get(&f, 98) != "0" {
                     return Err(invalid());
                 }
+                link.cancel_on_exit = match get(&f, 9005) {
+                    "" | "N" => false,
+                    "Y" => true,
+                    _ => return Err(invalid()),
+                };
                 if get(&f, 141) == "Y" && seq == 1 {
                     link.save("@RESET")?;
                     link.rx = 0;
@@ -429,7 +587,7 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                 continue;
             }
             if seq > link.rx + 1 && on {
-                link.push(&mut s, format!("2|7={}|16=0", link.rx + 1))?;
+                link.push(s, format!("2|7={}|16=0", link.rx + 1))?;
                 continue;
             }
             if seq != link.rx + 1 {
@@ -449,9 +607,15 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                         .filter(|n| (1..=120).contains(n))
                         .ok_or_else(invalid)?;
                     interval = Duration::from_secs(secs);
+                    venue
+                        .lock()
+                        .unwrap()
+                        .recovery
+                        .online
+                        .insert(link.profile.name.clone());
                     on = true;
                     link.push(
-                        &mut s,
+                        s,
                         format!(
                             "A|98=0|108={secs}{}",
                             if get(&f, 141) == "Y" { "|141=Y" } else { "" }
@@ -459,8 +623,8 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                     )?
                 }
                 "0" => (),
-                "1" => link.push(&mut s, format!("0|112={}", get(&f, 112)))?,
-                "5" => return link.push(&mut s, "5".into()),
+                "1" => link.push(s, format!("0|112={}", get(&f, 112)))?,
+                "5" => return link.push(s, "5".into()),
                 "4" if get(&f, 123) == "Y" => {
                     let next = get(&f, 36).parse::<u64>().map_err(|_| invalid())?;
                     if next <= seq {
@@ -474,7 +638,7 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                     let end = get(&f, 16).parse::<u64>().map_err(|_| invalid())?;
                     let to = if end == 0 { link.tx } else { end.min(link.tx) };
                     if from == 0 || from > to || link.sent.front().is_none_or(|a| a.0 > from) {
-                        return link.push(&mut s, "5|58=Resend unavailable".into());
+                        return link.push(s, "5|58=Resend unavailable".into());
                     }
                     let mut next = from;
                     for (n, msg, ts) in &link.sent {
@@ -486,15 +650,27 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                         }
                         if next < *n {
                             s.write_all(
-                                frame(next, &format!("4|123=Y|36={n}"), Some(ts)).as_bytes(),
+                                frame(
+                                    &link.profile.name,
+                                    next,
+                                    &format!("4|123=Y|36={n}"),
+                                    Some(ts),
+                                )
+                                .as_bytes(),
                             )?
                         }
-                        s.write_all(frame(*n, msg, Some(ts)).as_bytes())?;
+                        s.write_all(frame(&link.profile.name, *n, msg, Some(ts)).as_bytes())?;
                         next = n + 1;
                     }
                     if next <= to {
                         s.write_all(
-                            frame(next, &format!("4|123=Y|36={}", to + 1), Some(&utc())).as_bytes(),
+                            frame(
+                                &link.profile.name,
+                                next,
+                                &format!("4|123=Y|36={}", to + 1),
+                                Some(&utc()),
+                            )
+                            .as_bytes(),
                         )?
                     }
                 }
@@ -504,16 +680,17 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                         if v.failed {
                             return Err(io::Error::other("journal failed"));
                         }
-                        let mut out = link.poll(&v);
+                        let mut out = vec![];
                         match link.order(&f, &mut v) {
                             Ok(mut msgs) => out.append(&mut msgs),
-                            Err(e) => out.push(reject(&f, e, link)),
+                            Err(e) => out.push(reject(&f, e, link, &v)),
                         }
+                        out.extend(link.poll(&v));
                         out
                     };
                     link.save(&format!("@RX {seq}"))?;
                     for msg in responses {
-                        link.push(&mut s, msg)?
+                        link.push(s, msg)?
                     }
                 }
             }
@@ -523,11 +700,11 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
         }
         if on {
             if last.elapsed() > interval && !tested {
-                link.push(&mut s, "1|112=SIMX".into())?;
+                link.push(s, "1|112=SIMX".into())?;
                 tested = true
             }
             if beat.elapsed() >= interval {
-                link.push(&mut s, "0".into())?;
+                link.push(s, "0".into())?;
                 beat = Instant::now()
             }
             let reports = {
@@ -538,37 +715,11 @@ fn connection(mut s: TcpStream, venue: &Shared, link: &mut Link) -> io::Result<(
                 link.poll(&v)
             };
             for msg in reports {
-                link.push(&mut s, msg)?
+                link.push(s, msg)?
             }
         }
     }
 }
-pub fn start(venue: Shared) -> io::Result<()> {
-    let port = std::env::var("SIMX_FIX_PORT")
-        .unwrap_or_else(|_| "9001".into())
-        .parse::<u16>()
-        .map_err(io::Error::other)?;
-    if port == 0 {
-        return Ok(());
-    }
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    println!("FIX 4.4 BROKER -> SIMX on 127.0.0.1:{port}");
-    thread::spawn(move || {
-        let mut link = {
-            let mut state = venue.lock().unwrap();
-            let mut link = std::mem::take(&mut state.recovery).0;
-            // Rebuild cumulative state. Clients reconcile after restart with H.
-            for ticket in link.tickets.values_mut() {
-                ticket.collect(&state);
-            }
-            link
-        };
-        link.store = Some(venue.clone());
-        for s in listener.incoming().flatten() {
-            if let Err(e) = connection(s, &venue, &mut link) {
-                eprintln!("FIX: {e}")
-            }
-        }
-    });
-    Ok(())
+pub fn start(venue: Shared, require_keys: bool) -> io::Result<()> {
+    sessions::start(venue, require_keys)
 }

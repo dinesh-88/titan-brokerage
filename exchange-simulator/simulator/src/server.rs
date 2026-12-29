@@ -64,10 +64,10 @@ pub fn serve(symbol: Option<&str>) -> io::Result<()> {
     let access = Arc::new(Access::load()?);
     let session = Arc::new(Mutex::new(state));
     crate::dashboard::start(session.clone())?;
-    if access.enabled() {
+    if access.enabled() && std::env::var_os("SIMX_FIX_CONFIG").is_none() {
         println!("Native authentication enabled. FIX listener disabled.");
     } else {
-        crate::fix::start(session.clone())?;
+        crate::fix::start(session.clone(), access.enabled())?;
     }
     let tick = std::env::var("SIMX_TICK_MS")
         .unwrap_or_else(|_| "1000".into())
@@ -99,6 +99,7 @@ pub fn serve(symbol: Option<&str>) -> io::Result<()> {
         }
     });
     println!("SIMX default {default} listening on 127.0.0.1:{addr}. Ctrl+C to stop.");
+    let workers = Arc::new(());
     for incoming in listener.incoming() {
         let mut stream = match incoming {
             Ok(s) => s,
@@ -108,13 +109,15 @@ pub fn serve(symbol: Option<&str>) -> io::Result<()> {
                 continue;
             }
         };
-        if Arc::strong_count(&session) > 64 {
+        if Arc::strong_count(&workers) > 64 {
             let _ = writeln!(stream, "ERR busy");
             continue;
         }
+        let permit = workers.clone();
         let shared = session.clone();
         let access = access.clone();
         if let Err(e) = thread::Builder::new().spawn(move || {
+            let _permit = permit;
             if let Err(e) = handle(stream, shared, &access) {
                 eprintln!("connection: {e}")
             }

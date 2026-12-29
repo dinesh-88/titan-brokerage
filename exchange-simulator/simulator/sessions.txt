@@ -1,0 +1,5 @@
+# Trusted loopback demonstration only. "-" disables the local logon password.
+ALPHA TRADE 11 1 -
+BRAVO TRADE 22 1 -
+ALPHA_COPY COPY ALPHA -
+BRAVO_COPY COPY BRAVO -
