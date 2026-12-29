@@ -22,6 +22,59 @@ cargo run -q --offline -- send WATCH BET
 
 Ctrl+C stops the foreground process. EXIT leaves the console. Closing a client leaves the venue running. The monitor refreshes once per second. Prices move when generated or submitted liquidity trades.
 
+## Basic OMS and pre-trade risk
+
+The titan-oms process embeds the FIX gateway and runs risk checks for one simulated cash account per trading session. The standalone titan-gateway CLI is a raw test client that bypasses these checks. Give the OMS its own session and paired journals. Use an unused port and fresh paths for a new experiment.
+
+In terminal 1 run the manual exchange with the default BROKER session. Stop any previous instance on these ports first.
+
+```bash
+cargo build --workspace --release --locked --offline
+mkdir -p data
+SIMX_PORT=9200 SIMX_FIX_PORT=9201 SIMX_WEB_PORT=9202 SIMX_AUTO=0 \
+SIMX_JOURNAL=data/oms-exchange.journal target/release/titan-simulator
+```
+
+In terminal 2 start the broker. The example uses 100,000 cents of simulated cash.
+
+```bash
+SIMX_FIX_PORT=9201 BROKER_DATA=data/oms OMS_CASH_CENTS=100000 target/release/titan-oms
+```
+
+Wait for READY, then enter these commands one at a time. Wait for the exchange acknowledgement before changing an order.
+
+```text
+ACCOUNT
+NEW 1 ALP BUY 100 10 DAY
+ACCOUNT
+NEW 2 ALP BUY 1 10 DAY
+ORDERS
+```
+
+The first order reserves all available cash. The second prints REJECT insufficient cash. In terminal 3 simulate a partial fill with another participant.
+
+```bash
+SIMX_PORT=9200 target/release/titan-simulator send ALP NEW 2 1 100 SELL 20 10 IOC
+```
+
+After the execution report, go back to terminal 2.
+
+```text
+POSITION ALP
+REPLACE 3 1 ALP BUY 80 9 DAY
+ACCOUNT
+CANCEL 4 3 ALP BUY
+ORDERS
+ACCOUNT
+QUIT
+```
+
+After the cancellation the account has 20 ALP shares and 80,000 cents available. Input prices are decimal currency amounts. Local order prices, cash and limits are displayed in cents. REPLACE specifies the new total including fills. Use a fresh ID for every change and the latest accepted ID as the original ID.
+
+OMS_CASH_CENTS defaults to 10,000,000. Accounts start with zero shares. Orders are limited to 1,000 shares and 2,500,000 cents per order. The RMS reserves cash for buys and shares for sells. While a change is pending it covers the higher quantity and price until confirmation. No short selling, leverage, fees or settlement delays are modeled.
+
+Restart both processes with the same settings to recover orders and balances. Opening cash must match the OMS journal. Unknown executions and gaps in cumulative fills stop processing for reconciliation. Unconfirmed orders can retain reservations after a disconnect. Use STATUS and verify against exchange records before retrying. These local checks only cover orders entered through this OMS.
+
 ## Broker market data service
 
 Run the following from the repository root in terminal 1. Use the same build of SIMX and the service.
@@ -290,7 +343,8 @@ cargo run --locked --offline -- ALP < exchange-simulator/simulator/demo.txt
 | --- | --- |
 | `crates/fix-engine` | Shared FIX framing, UTC timestamps and checksum validation |
 | `broker/market-data` | Read-only FIX client, local books, HTTP and streaming API |
-| `broker/exchange-gateway` | Interactive SIMX FIX initiator |
+| `broker/exchange-gateway` | Shared SIMX FIX initiator and raw CLI |
+| `broker/oms` | Single-account order tracking and risk checks |
 | `crates/domain` | Shared identifiers, prices, quantities and listing rules |
 | `exchange-simulator/matching-engine` | Order book, matching logic and integration tests |
 | `exchange-simulator/simulator` | Command-line executable and demo input |
@@ -335,8 +389,9 @@ cargo build --workspace --locked --offline
 python3 scripts/smoke.py
 python3 scripts/gateway.py
 python3 scripts/market_data.py
+python3 scripts/oms.py
 ```
 
-The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. The gateway test uses ports 19600 and 19601 and deliberately restarts SIMX. The market data test uses ports 19700 through 19702. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
+The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. The gateway test uses ports 19600 and 19601 and deliberately restarts SIMX. The market data test uses ports 19700 through 19702. The OMS test uses ports 19810 and 19811. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.
 
 [MIT license](LICENSE)
