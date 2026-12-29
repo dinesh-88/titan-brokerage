@@ -1,9 +1,0 @@
-[package]
-name = "titan-oms"
-version = "0.1.0"
-edition = "2021"
-license = "MIT"
-
-[dependencies]
-titan-gateway = { path = "../exchange-gateway" }
-titan-domain = { path = "../../crates/domain" }

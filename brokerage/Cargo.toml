@@ -1,0 +1,14 @@
+[workspace]
+members = ["services/*", "crates/*", "tools/*"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+titan-structure = { path = "crates/broker-structure" }
+titan-domain = { path = "../shared/domain" }
+titan-connector = { path = "crates/exchange-gateway" }
+titan-fix = { path = "../fix-engine" }
+titan-trading-core = { path = "crates/trading-core" }

@@ -1,0 +1,15 @@
+# COMPANY tenant name
+# BRANCH / DESK / CLIENT tenant local-id parent-id name
+# Branches belong directly to the company, so omit their parent-id.
+# ACCOUNT tenant account-id client-id FIX-session name
+COMPANY 11 Alpha Securities
+BRANCH 11 1 Central
+DESK 11 1 1 Equities
+CLIENT 11 1 1 Example Fund
+ACCOUNT 11 1 1 ALPHA Cash
+
+COMPANY 22 Bravo Securities
+BRANCH 22 1 Central
+DESK 22 1 1 Equities
+CLIENT 22 1 1 Example Fund
+ACCOUNT 22 1 1 BRAVO Cash

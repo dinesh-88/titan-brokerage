@@ -1,0 +1,13 @@
+[workspace]
+members = ["simulator", "matching-engine"]
+default-members = ["simulator"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+titan-domain = { path = "../shared/domain" }
+titan-fix = { path = "../fix-engine" }
+titan-matching = { path = "matching-engine" }

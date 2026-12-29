@@ -1,7 +1,0 @@
-[package]
-name = "titan-matching"
-version = "0.3.0"
-edition = "2021"
-
-[dependencies]
-titan-domain = { path = "../../crates/domain" }

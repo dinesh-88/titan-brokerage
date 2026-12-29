@@ -2,10 +2,11 @@
 # Run a timed sequence against an already-running SIMX instance.
 # Each non-comment line gives elapsed milliseconds and a command.
 set -euo pipefail
-input=${1:-exchange-simulator/simulator/day.txt}
+input=${1:-exchange/scenarios/day.txt}
 exec 3< "$input"
 cd "$(dirname "$0")/.."
-cargo build --locked --offline -q -p titan-simulator
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --manifest-path exchange/Cargo.toml --locked --offline -q -p titan-simulator
 binary="${CARGO_TARGET_DIR:-target}/debug/titan-simulator"
 prev=0
 while read -r time command <&3 || [[ -n "$time" ]]; do

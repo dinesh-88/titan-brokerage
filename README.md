@@ -2,25 +2,71 @@
 
 SIMX is a local Rust exchange simulator. The default server continuously generates orders and trades for 1,002 listings, including ALP, BET and 1,000 randomly generated X-prefixed symbols. The names, starting prices and seeds are fixed for repeatable replay. All activity uses fictional instruments. No broker account, Docker, external database or message broker is required.
 
-## Run
+## Separate builds
 
-Install [Rust with Cargo](https://rustup.rs/) and a native linker. Tested with Rust 1.85.0. The workspace uses the standard library only.
+The top directory coordinates local development. Brokerage and exchange have separate Cargo workspaces and lockfiles. Both depend on the independent FIX library and shared financial types. The matching engine belongs to the exchange. The raw gateway tool belongs to the brokerage.
+
+Build either product without the other product's source. Keep fix-engine/ and shared/ beside the selected directory.
 
 ```bash
-git clone https://github.com/dinesh-88/titan-brokerage.git
-cd titan-brokerage
-cargo run --locked --offline
+cargo build --manifest-path brokerage/Cargo.toml --workspace --locked --offline
+cargo build --manifest-path exchange/Cargo.toml --workspace --locked --offline
+cargo test --manifest-path fix-engine/Cargo.toml --locked --offline
+```
+
+Standalone Cargo builds write to the selected project's target directory. The scripts use one target directory at the top level for local integration.
+
+## Start the local stack
+
+Install Rust with Cargo and a native linker. Tested with Rust 1.85.0. Run these commands from the repository root. No Docker, Kafka or additional servers are required.
+
+Run each command in its own terminal, starting with SIMX. The launcher builds the required release binary and runs it in the foreground.
+
+```bash
+bash scripts/run.sh simx
+bash scripts/run.sh market-data
+bash scripts/run.sh trading ALPHA
+bash scripts/run.sh trading BRAVO
+```
+
+BRAVO is optional. Check [market data readiness](http://127.0.0.1:9100/health). After READY, enter STRUCTURE and ACCOUNT in either trading terminal. Type QUIT to close each trading session and use Ctrl+C for the other processes. The launcher stores paired journals under data/local by default. Keep the same settings across restarts.
+
+## Run SIMX alone
+
+```bash
+cargo run --manifest-path exchange/Cargo.toml --locked --offline
 ```
 
 Open [the market monitor](http://127.0.0.1:9002/) while the process runs. In a second terminal at the repository root use the Bash console or send a command directly.
 
 ```bash
 bash scripts/console.sh
-cargo run -q --offline -- send ALP QUOTE
-cargo run -q --offline -- send WATCH BET
+cargo run --manifest-path exchange/Cargo.toml -q --offline -- send ALP QUOTE
+cargo run --manifest-path exchange/Cargo.toml -q --offline -- send WATCH BET
 ```
 
 Ctrl+C stops the foreground process. EXIT leaves the console. Closing a client leaves the venue running. The monitor refreshes once per second. Prices move when generated or submitted liquidity trades.
+
+## Broker structure
+
+Use one company per tenant, with branches, desks, clients and accounts beneath it. The example uses identical client names and account numbers in two firms. Each account binds to a unique FIX trading session. Match the company and account IDs to the SIMX trading profile. SIMX and the OMS read separate configuration files, so verify the mapping when editing them.
+
+Build with `bash scripts/build.sh`. Run each command in its own terminal from the project root using fresh journals.
+
+```bash
+mkdir -p data
+SIMX_AUTO=0 SIMX_FIX_CONFIG=exchange/config/sessions.txt SIMX_JOURNAL=data/structure.journal target/debug/titan-simulator
+```
+
+```bash
+BROKER_STRUCTURE=brokerage/config/structure.txt BROKER_ID=ALPHA BROKER_DATA=data/structure target/debug/titan-oms
+```
+
+```bash
+BROKER_STRUCTURE=brokerage/config/structure.txt BROKER_ID=BRAVO BROKER_DATA=data/structure target/debug/titan-oms
+```
+
+After READY enter `STRUCTURE`, `ACCOUNT` or `ORDERS` in either OMS. Use `QUIT` to exit. The directory is loaded at startup, with parents listed before children. Duplicate IDs within the same company and record type, missing parents, reused sessions and changes to a journal's numeric hierarchy are rejected. Omitting BROKER_STRUCTURE keeps the original single-session mode. This is a trusted local configuration, with one account per session and no user authentication layer.
 
 ## Basic OMS and pre-trade risk
 
@@ -29,7 +75,7 @@ The titan-oms process embeds the FIX gateway and runs risk checks for one simula
 In terminal 1 run the manual exchange with the default BROKER session. Stop any previous instance on these ports first.
 
 ```bash
-cargo build --workspace --release --locked --offline
+bash scripts/build.sh --release
 mkdir -p data
 SIMX_PORT=9200 SIMX_FIX_PORT=9201 SIMX_WEB_PORT=9202 SIMX_AUTO=0 \
 SIMX_JOURNAL=data/oms-exchange.journal target/release/titan-simulator
@@ -80,7 +126,7 @@ Restart both processes with the same settings to recover orders and balances. Op
 Run the following from the repository root in terminal 1. Use the same build of SIMX and the service.
 
 ```bash
-cargo build --workspace --release --locked --offline
+bash scripts/build.sh --release
 target/release/titan-simulator
 ```
 
@@ -116,9 +162,9 @@ Use the same SIMX_CONFIG and SIMX_FIX_PORT for both processes. For a custom sess
 Build both binaries from the repository root. Start a manual SIMX market in terminal 1 for a deterministic two-broker example. Keep the same server and gateway journals together across restarts.
 
 ```bash
-cargo build --workspace --release --locked --offline
+bash scripts/build.sh --release
 mkdir -p data
-SIMX_AUTO=0 SIMX_FIX_CONFIG=exchange-simulator/simulator/sessions.txt \
+SIMX_AUTO=0 SIMX_FIX_CONFIG=exchange/config/sessions.txt \
 SIMX_JOURNAL=data/market.journal target/release/titan-simulator
 ```
 
@@ -165,15 +211,15 @@ All three sockets bind only to 127.0.0.1. Use a trusted development host. By def
 | SIMX_CONFIG | embedded listings.txt | Path to custom whitespace-separated listing definitions |
 | SIMX_JOURNAL | unset | Optional append-only file for restart recovery |
 
-Use the dashboard filter for a symbol or prefix, for example [XABPY](http://127.0.0.1:9002/?symbol=XABPY). The monitor shows 20 listings per page. Run `cargo run -q --offline -- send WATCH XABPY` for a continuous stream. Automatic trading processes all enabled listings at one timestamp per batch.
+Use the dashboard filter for a symbol or prefix, for example [XABPY](http://127.0.0.1:9002/?symbol=XABPY). The monitor shows 20 listings per page. Run `cargo run --manifest-path exchange/Cargo.toml -q --offline -- send WATCH XABPY` for a continuous stream. Automatic trading processes all enabled listings at one timestamp per batch.
 
-**Existing journals** require the exact original listings. Set `SIMX_CONFIG=exchange-simulator/simulator/original.txt` to reopen or export an older default ALP/BET journal. For all 1,002 listings use a fresh journal path and leave SIMX_CONFIG unset. Full-feed FIX journaling can grow quickly.
+**Existing journals** require the exact original listings. Set `SIMX_CONFIG=exchange/config/original.txt` to reopen or export an older default ALP/BET journal. For all 1,002 listings use a fresh journal path and leave SIMX_CONFIG unset. Full-feed FIX journaling can grow quickly.
 
-Copy [listings.txt](exchange-simulator/simulator/listings.txt) to configure symbol, tick in cents, lot, maximum order size, low, midpoint, high and seed. Use uppercase alphabetic symbols. Prices use positive cents and quantities use whole shares. The default symbol is ALP. Run `cargo run -- serve BET` to change it. Every configured book runs concurrently. Each automatic batch replaces synthetic quotes at three levels per side and sends a protected IOC against actual resting orders. Manual orders can trade with these quotes.
+Copy [listings.txt](shared/listings.txt) to configure symbol, tick in cents, lot, maximum order size, low, midpoint, high and seed. Use uppercase alphabetic symbols. Prices use positive cents and quantities use whole shares. The default symbol is ALP. Run `cargo run --manifest-path exchange/Cargo.toml -- serve BET` to change it. Every configured book runs concurrently. Each automatic batch replaces synthetic quotes at three levels per side and sends a protected IOC against actual resting orders. Manual orders can trade with these quotes.
 
 ### Manual session
 
-For a repeatable example start a fresh process with `SIMX_AUTO=0 cargo run --offline`. Paste these commands into `bash scripts/console.sh` in another terminal.
+For a repeatable example start a fresh process with `SIMX_AUTO=0 cargo run --manifest-path exchange/Cargo.toml --offline`. Paste these commands into `bash scripts/console.sh` in another terminal.
 
 ```text
 ALP NEW 1 1 1 SELL 40 9.90 DAY
@@ -226,7 +272,7 @@ AMENDSTOP has the same arguments as STOP. It validates before replacing the pend
 Run this isolated example to see a breaker, expiry, stop amendment, tenant kill and closing auction without affecting any running server.
 
 ```bash
-cargo run --locked --offline -- scenario < exchange-simulator/simulator/controls.txt
+cargo run --manifest-path exchange/Cargo.toml --locked --offline -- scenario < exchange/scenarios/controls.txt
 ```
 
 Prefix commands with the symbol. Run `ALP LIMITS` to inspect current settings. The six optional numerical controls default to zero (disabled). Set all six together. For example, `ALP LIMITS 100000 10 20 100 1000 500` applies these settings in order.
@@ -258,7 +304,7 @@ KILL, ENABLE and MASSCANCEL accept either a symbol or VENUE and either a tenant 
 For optional native authentication, create a private file under the ignored data directory with one entry per line. Use a distinct 16–256 byte token without whitespace per entry, followed by either ADMIN or a numeric tenant and account. At least one administrator is required. Set file permissions to owner-only. Keep local test tokens out of the repository.
 
 ```bash
-SIMX_ACCESS_FILE=data/participants.key cargo run --offline
+SIMX_ACCESS_FILE=data/participants.key cargo run --manifest-path exchange/Cargo.toml --offline
 ```
 
 Set SIMX_TOKEN in the client environment for the send command and Bash console. On a persistent TCP connection, send `AUTH token` first. An account can submit, amend and cancel its own orders and query public quotes. Controls, full histories and WATCH are restricted to operators. This local test mode uses plaintext loopback traffic, leaves the read-only market dashboard public on loopback and disables FIX unless SIMX_FIX_CONFIG supplies passwords for every session. Set SIMX_WEB_PORT=0 to disable the dashboard.
@@ -270,7 +316,7 @@ On a persistent native socket, `COD ON` cancels orders and stops accepted on tha
 `WATCH ALP` opens a dedicated socket. SNAP is a full depth and statistics snapshot. EVENT carries a per-symbol batch sequence, elapsed milliseconds, command type and engine events separated by vertical bars. A SNAP follows each group of batches. Ignore idle PING lines. Resume with `WATCH ALP 42` to request batches after sequence 42. A GAP response contains the new full snapshot when the cursor is outside the 1024-batch buffer. Reconcile order history separately after a gap. Treat a fresh process without a journal as a new stream.
 
 ```bash
-cargo run --offline -- scenario < exchange-simulator/simulator/day.txt
+cargo run --manifest-path exchange/Cargo.toml --offline -- scenario < exchange/scenarios/day.txt
 ```
 
 The scenario runner uses a new isolated venue and absolute virtual milliseconds. It advances without sleeping. Use explicit TICK commands for deterministic liquidity. For wall-clock pacing against a running manual server, use `bash scripts/session.sh` from the repository root. This changes the running books, sleeps between commands and includes command overhead. The sample ends with both markets closed. The script accepts a custom scenario path.
@@ -279,7 +325,7 @@ The scenario runner uses a new isolated venue and absolute virtual milliseconds.
 
 ```bash
 mkdir -p data
-SIMX_JOURNAL=data/simx.journal cargo run --locked --offline
+SIMX_JOURNAL=data/simx.journal cargo run --manifest-path exchange/Cargo.toml --locked --offline
 ```
 
 Restart with the same command, listing file, default listing and initial AUTO setting. Use one writer per journal. The server checks each record and replays commands to rebuild books, clock and FIX state. Invalid or incomplete records stop startup. Preserve the file for inspection. Use a fresh path for a separate experiment. Without a journal all data is volatile.
@@ -292,10 +338,10 @@ By default use SenderCompID BROKER (tenant 1, account 1) and TargetCompID SIMX. 
 
 ```bash
 mkdir -p data
-SIMX_FIX_CONFIG=exchange-simulator/simulator/sessions.txt SIMX_JOURNAL=data/simx.journal cargo run --release --locked --offline
+SIMX_FIX_CONFIG=exchange/config/sessions.txt SIMX_JOURNAL=data/simx.journal cargo run --manifest-path exchange/Cargo.toml --release --locked --offline
 ```
 
-Check connections from another terminal with `cargo run -q --offline -- send SESSIONS`. Each sender has independent sequence numbers and only one active connection. A COPY session receives execution reports from its named trading session and can catch up after disconnect. Keep session names and account mappings stable across journal restarts.
+Check connections from another terminal with `cargo run --manifest-path exchange/Cargo.toml -q --offline -- send SESSIONS`. Each sender has independent sequence numbers and only one active connection. A COPY session receives execution reports from its named trading session and can catch up after disconnect. Keep session names and account mappings stable across journal restarts.
 
 Each line is `NAME TRADE tenant account password`, `NAME COPY source password` or `NAME MD password`. The sample uses a dash for unauthenticated loopback testing. For passwords use a private file such as data/sessions.key and send tag 554 on Logon. Use 16–256 printable ASCII characters without spaces or pipes. Traffic is plaintext.
 
@@ -322,41 +368,27 @@ Use `AT 60000 ALP CLOSE` and `AT 90000 ALP OPEN` on a fresh simulation to close 
 Stop the writer before exporting a journal or use a consistent copy. Use the same listing configuration as the server. CSV includes simulated fills against automatic liquidity.
 
 ```bash
-cargo run -q --offline -- export data/simx.journal > trades.csv
+cargo run --manifest-path exchange/Cargo.toml -q --offline -- export data/simx.journal > trades.csv
 ```
 
 ## One-shot demo and replay
 
 ```bash
-cargo run --locked --offline -- demo
+cargo run --manifest-path exchange/Cargo.toml --locked --offline -- demo
 ```
 
 The demo prints a trade for 40 at 9.90, a resting bid for 60 at 10.00, then a cancellation and empty depth. To replay the same input from a file, run the following from the repository root.
 
 ```bash
-cargo run --locked --offline -- ALP < exchange-simulator/simulator/demo.txt
+cargo run --manifest-path exchange/Cargo.toml --locked --offline -- ALP < exchange/scenarios/demo.txt
 ```
-
-## Workspace layout
-
-| Directory | Role |
-| --- | --- |
-| `crates/fix-engine` | Shared FIX framing, UTC timestamps and checksum validation |
-| `broker/market-data` | Read-only FIX client, local books, HTTP and streaming API |
-| `broker/exchange-gateway` | Shared SIMX FIX initiator and raw CLI |
-| `broker/oms` | Single-account order tracking and risk checks |
-| `crates/domain` | Shared identifiers, prices, quantities and listing rules |
-| `exchange-simulator/matching-engine` | Order book, matching logic and integration tests |
-| `exchange-simulator/simulator` | Command-line executable and demo input |
-
-The simulator calls the matching engine in the same process. Run the engine tests independently with `cargo test --offline -p titan-matching`.
 
 ## Legacy single-book replay
 
 Use ALP for a 0.01 tick or BET for 0.05. Quantities are positive whole shares. Times are nondecreasing virtual milliseconds. In interactive mode press Ctrl+D to finish on Unix.
 
 ```bash
-cargo run --offline -- BET <<'ORDERS'
+cargo run --manifest-path exchange/Cargo.toml --offline -- BET <<'ORDERS'
 0 NEW 1 10 101 SELL 50 12.50 DAY
 1 NEW 2 20 102 BUY 80 12.55 DAY
 2 REPLACE 2 20 102 70 12.45
@@ -380,16 +412,17 @@ Event lines begin with sequence and virtual time. TRADE fields are execution ID,
 
 ## Verify
 
+Run `bash scripts/check.sh` for the workspace checks and integration suites. Individual commands are listed below.
+
 ```bash
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --offline -- -D warnings
-cargo test --workspace --locked --offline
-cargo run --release --offline -- bench
-cargo build --workspace --locked --offline
-python3 scripts/smoke.py
-python3 scripts/gateway.py
-python3 scripts/market_data.py
-python3 scripts/oms.py
+python3 tests/architecture.py
+bash scripts/check.sh
+cargo run --manifest-path exchange/Cargo.toml --release --offline -- bench
+bash scripts/build.sh
+python3 tests/integration/smoke.py
+python3 tests/integration/gateway.py
+python3 tests/integration/market_data.py
+python3 tests/integration/oms.py
 ```
 
 The optional smoke test needs Python 3 and free loopback ports 19500 through 19502. The gateway test uses ports 19600 and 19601 and deliberately restarts SIMX. The market data test uses ports 19700 through 19702. The OMS test uses ports 19810 and 19811. Formatting and linting use rustfmt and Clippy. The benchmark times 100,000 alternating submissions with event formatting in memory. It excludes network and storage costs.

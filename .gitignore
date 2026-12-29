@@ -1,5 +1,5 @@
 # Rust build output (track Cargo.lock)
-/target/
+target/
 **/*.rs.bk
 # Local credentials and runtime data
 .env
